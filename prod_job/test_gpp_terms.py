@@ -25,43 +25,31 @@ import run_gpp_diagnostics as runner
 
 
 class TestBeta(unittest.TestCase):
-    def test_docs_vs_fortran_at_low_co2(self):
-        # Docs form would clamp at 1; Fortran drops below 1.
-        beta = gt.beta_co2(330.0)
-        self.assertAlmostEqual(beta, 1.0 + 0.3 * math.log(330.0 / 360.0), places=12)
-        self.assertLess(beta, 1.0)
-
     def test_reference_is_one(self):
         self.assertAlmostEqual(gt.beta_co2(360.0), 1.0, places=12)
 
-    def test_zero_co2(self):
+    def test_zero_at_and_below_compensation_point(self):
         self.assertEqual(gt.beta_co2(0.0), 0.0)
+        self.assertEqual(gt.beta_co2(gt.CO2_COMP), 0.0)
+        self.assertGreater(gt.beta_co2(gt.CO2_COMP + 10.0), 0.0)
 
-    def test_shuts_off_near_13_ppm(self):
-        # 1 + 0.3 ln(C/360) = 0 => C/360 = exp(-1/0.3)
-        cutoff = 360.0 * math.exp(-1.0 / 0.3)
-        self.assertEqual(gt.beta_co2(cutoff * 0.5), 0.0)
-        self.assertGreater(gt.beta_co2(cutoff * 1.5), 0.0)
+    def test_matches_allen_prasad_c3_curve(self):
+        # Allen & Prasad (2004) Fig. 1, ratio to ~360 ppm.
+        self.assertAlmostEqual(gt.beta_co2(700.0), 1.39, places=2)
+        self.assertAlmostEqual(gt.beta_co2(900.0), 1.50, places=2)
+        self.assertAlmostEqual(gt.beta_co2(200.0), 0.60, places=2)
 
-    def test_venuslike_plant_co2_is_clamped(self):
+    def test_flat_above_saturation(self):
+        top = gt.beta_co2(gt.CO2_SAT)
+        self.assertEqual(gt.beta_co2(5000.0), top)
+        self.assertEqual(gt.beta_co2(1.0e6), top)
+
+    def test_plant_co2_is_not_clamped(self):
         ppmv = ap.co2_ppmv_from_params(ap.VENUSLIKE_GASES)
         self.assertGreater(ppmv, 9.0e5)
-        plant = gt.plant_co2_ppmv(ppmv)
-        self.assertAlmostEqual(plant, gt.CO2VEG_MAX)
-        beta = gt.beta_co2(ppmv)
-        self.assertAlmostEqual(beta, gt.beta_co2(gt.CO2VEG_MAX))
-
-    def test_beta_is_bounded_by_the_plant_co2_clamp(self):
-        self.assertEqual(gt.beta_co2(360.0), 1.0)
-        top = 1.0 + gt.CO2_SENS * math.log(gt.CO2VEG_MAX / gt.CO2_REF)
-        self.assertAlmostEqual(gt.beta_co2(1000.0), top)
-        self.assertAlmostEqual(gt.beta_co2(1.0e6), top)
-        self.assertAlmostEqual(top, 1.3065, places=3)
-
-    def test_earth_co2_is_below_the_clamp(self):
-        ppmv = ap.co2_ppmv_from_params(ap.EARTHLIKE_GASES)
-        self.assertLess(ppmv, gt.CO2VEG_MAX)
         self.assertAlmostEqual(gt.plant_co2_ppmv(ppmv), ppmv)
+        earth = ap.co2_ppmv_from_params(ap.EARTHLIKE_GASES)
+        self.assertAlmostEqual(gt.plant_co2_ppmv(earth), earth)
 
 
 class TestLimitationFunctions(unittest.TestCase):
@@ -150,8 +138,8 @@ class TestSummarize(unittest.TestCase):
         self.assertIsNone(rec["gpp"])
         self.assertIsNone(rec["gppw"])
         self.assertAlmostEqual(rec["p_total_bar"], ap.VENUS_SURFACE_BAR, places=6)
-        self.assertAlmostEqual(rec["co2veg_ppmv"], gt.CO2VEG_MAX, places=6)
-        self.assertAlmostEqual(rec["beta"], gt.beta_co2(gt.CO2VEG_MAX))
+        self.assertGreater(rec["co2veg_ppmv"], 1.0e7)
+        self.assertAlmostEqual(rec["beta"], gt.beta_co2(gt.CO2_SAT))
         self.assertEqual(rec["vtype"], 3)
         self.assertAlmostEqual(rec["modeltop"], 50.0, places=5)
         self.assertTrue(rec["drycore"])
@@ -159,14 +147,13 @@ class TestSummarize(unittest.TestCase):
             rec["timestep_p_factor"], ap.THICK_TIMESTEP_MIN / 45.0, places=5
         )
 
-    def test_venus_air_co2_clamped_in_summary(self):
+    def test_venus_air_co2_saturates_beta_in_summary(self):
         fields = self._toy_fields()
         fields["params"] = dict(ap.VENUSLIKE_GASES)
         fields["atmos_type"] = "co2"
         rec = gt.summarize_from_fields(**fields)
         self.assertGreater(rec["co2_ppmv"], 9.0e5)
-        self.assertAlmostEqual(rec["co2veg_ppmv"], gt.CO2VEG_MAX)
-        self.assertAlmostEqual(rec["beta"], gt.beta_co2(gt.CO2VEG_MAX))
+        self.assertAlmostEqual(rec["beta"], gt.beta_co2(gt.CO2_SAT))
 
 
 class TestAttribution(unittest.TestCase):
@@ -203,7 +190,7 @@ class TestAttribution(unittest.TestCase):
         # Same mixing ratio in thinner air: less CO2 for plants.
         self.assertAlmostEqual(
             gt.plant_co2_ppmv(earth_ppmv, 0.1 * gt.P_EARTH_BAR), 0.1 * earth_ppmv)
-        self.assertEqual(gt.plant_co2_ppmv(800.0, 2 * gt.P_EARTH_BAR), gt.CO2VEG_MAX)
+        self.assertAlmostEqual(gt.plant_co2_ppmv(800.0, 2 * gt.P_EARTH_BAR), 1600.0)
 
     def test_water_budget_plant_co2_and_climate(self):
         n2_co2 = gt.plant_co2_ppmv(
@@ -233,19 +220,19 @@ class TestAttribution(unittest.TestCase):
         )
         budget = gt.water_budget_vs_reference(vs, ref)
         self.assertTrue(vs["crashed"])
-        self.assertAlmostEqual(vs["co2veg_ppmv"], gt.CO2VEG_MAX)
         self.assertAlmostEqual(
-            budget["dln"]["co2veg_ppmv"], math.log(gt.CO2VEG_MAX / n2_co2), places=6)
+            budget["dln"]["co2veg_ppmv"], math.log(vs["co2veg_ppmv"] / n2_co2), places=6)
         self.assertIsNone(budget["dln"]["gppw_climate"])
 
-    def test_mars_surface_plant_co2_hits_clamp(self):
+    def test_mars_surface_plant_co2_is_saturated(self):
         # ~6 mbar of CO2 is ~15x Earth's partial pressure despite the thin air.
         ms = gt.preset_only_record(
             mass_ratio=1.0, mstar=1.0, au=1.0,
             atmos_type="mars_surface", physics_mode="other",
         )
         self.assertGreater(ms["pCO2_bar"], 10 * ap.EARTHLIKE_GASES["pCO2"])
-        self.assertAlmostEqual(ms["co2veg_ppmv"], gt.CO2VEG_MAX)
+        self.assertGreater(ms["co2veg_ppmv"], gt.CO2_SAT)
+        self.assertEqual(ms["beta"], gt.beta_co2(gt.CO2_SAT))
         self.assertEqual(ms["vtype"], 4)
 
     def test_attach_surface_stubs_on_existing_grid(self):
@@ -428,6 +415,9 @@ class TestRunConfigs(unittest.TestCase):
         self.assertEqual(ms["physics_mode"], "other")
         self.assertFalse(ms["ozone"])
 
+    def test_run_config_pressure_defaults_to_mass(self):
+        self.assertEqual(ap.resolve_run_config({"atmos_type": "n2"})["pressure_scaling"], "mass")
+
     def test_n2_keeps_earth_physics_and_ozone(self):
         cfg = ap.resolve_run_config({"atmos_type": "n2"})
         self.assertEqual(cfg["physics_mode"], "earth")
@@ -488,8 +478,8 @@ class TestRunConfigs(unittest.TestCase):
         self.assertTrue(all(c["physics_mode"] == "earth" and c["ozone"] for c in cfgs))
         self.assertEqual(
             [(c["pressure_scaling"], c["co2_scaling"]) for c in cfgs],
-            [("fixed", "mixing_ratio"), ("mass", "mixing_ratio"),
-             ("mass", "partial_pressure"), ("mass", "surface_area")],
+            [("mass", "mixing_ratio"), ("mass", "partial_pressure"),
+             ("mass", "surface_area"), ("fixed", "mixing_ratio")],
         )
         tags = {ap.regime_file_tag(mode, c["atmos_type"], c["physics_mode"],
                                    c["pressure_scaling"], c["co2_scaling"]) for c in cfgs}
@@ -719,7 +709,8 @@ class TestDiagnosticCli(unittest.TestCase):
     def test_pressure_plots_skip_crashes_and_use_1_bar_reference(self):
         import plot_pressure_sweep as pplot
         records = [
-            {"p_target_bar": p, "crashed": crashed, "area_gpp": g,
+            {"p_target_bar": p, "crashed": crashed, "area_gpp": g, "mass_ratio": 1.0,
+             "planet_gpp_pgc_yr": None if g is None else 10.0 * g,
              "ts_global_C": 15.0, "ts_land_area_C": 8.0}
             for p, crashed, g in ((3.0, False, 1.0), (0.5, False, 3.0),
                                   (1.0, False, 2.0), (5.0, True, None))
@@ -732,7 +723,7 @@ class TestDiagnosticCli(unittest.TestCase):
             self.assertEqual([rec["p_target_bar"] for rec in loaded], [0.5, 1.0, 3.0])
             self.assertEqual(pplot.reference_record(loaded)["area_gpp"], 2.0)
             self.assertEqual(pplot.main([path]), 0)
-            for name in ("sweep_gpp.png", "sweep_temp.png"):
+            for name in ("sweep_gpp.png", "sweep_total.png", "sweep_temp.png"):
                 self.assertTrue(os.path.isfile(os.path.join(tmp, name)))
 
     def test_aliases_and_mars_are_accepted(self):
@@ -1156,7 +1147,7 @@ class TestSimbaPatch(unittest.TestCase):
         self.assertTrue(os.path.isfile(path), path)
         with open(path) as handle:
             text = handle.read()
-        for token in ("co2veg", "co2veg_max", "t_hot", "t_kill", "zco2p"):
+        for token in ("co2veg", "t_hot", "t_kill", "zco2p", "c3_rate", "co2_sat"):
             self.assertIn(token, text)
 
 
@@ -1189,6 +1180,39 @@ class TestIronContent(unittest.TestCase):
         # Mantle loss outweighs the smaller radius: less pressure.
         self.assertLess(mh.atmosphere_scale_factors(1.0, "mass", 0.45)[0], 1.0)
         self.assertEqual(mh.atmosphere_scale_factors(1.0, "fixed", 0.45)[0], 1.0)
+
+
+class TestStarlight(unittest.TestCase):
+    @unittest.skipIf(mh is None, "model_helpers needs ExoPlaSim deps")
+    def test_one_solar_mass_is_present_day_sun(self):
+        startemp, flux = mh.stellar_mass_to_temp_flux(1.0, 1.0)
+        self.assertEqual(startemp, 5772.0)
+        self.assertAlmostEqual(flux, 1361.0, delta=2.0)
+
+
+class TestMassPressureSweep(unittest.TestCase):
+    @unittest.skipIf(mh is None, "model_helpers needs ExoPlaSim deps")
+    def test_pressure_inverts_to_mass(self):
+        import run_mass_pressure_sweep as mps
+        earth_p = mps.surface_pressure_bar(1.0, "n2", "mixing_ratio", None)
+        self.assertAlmostEqual(mps.mass_for_pressure(earth_p), 1.0, places=4)
+        for p in (0.5, 3.0, 9.0):
+            mass = mps.mass_for_pressure(p)
+            self.assertAlmostEqual(
+                mps.surface_pressure_bar(mass, "n2", "mixing_ratio", None), p, places=4)
+        self.assertGreater(mps.mass_for_pressure(3.0), mps.mass_for_pressure(1.0))
+
+    @unittest.skipIf(mh is None, "model_helpers needs ExoPlaSim deps")
+    def test_points_carry_their_planet(self):
+        import run_mass_pressure_sweep as mps
+        point = mps.plan_points([3.0], "n2", "mixing_ratio", None)[0]
+        bulk = mh.planet_bulk(point["mass"])
+        self.assertAlmostEqual(point["radius_rearth"], bulk["radius"])
+        self.assertAlmostEqual(point["p_actual_bar"], 3.0, places=3)
+        self.assertIn("radius extrapolated", mps.point_warnings(point))
+        suffix = mps.workdir_suffix("n2", "earth", point, "mixing_ratio", None)
+        self.assertIn("_pmass_co2mix", suffix)
+        self.assertTrue(suffix.endswith("_P3"))
 
 
 if __name__ == "__main__":

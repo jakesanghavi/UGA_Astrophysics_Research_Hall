@@ -277,7 +277,7 @@ def resolve_run_config(raw, default_run_mode="normal"):
         "atmos_params": raw.get("atmos_params"),
         "run_mode": raw.get("run_mode", default_run_mode),
         "ozone": bool(ozone),
-        "pressure_scaling": resolve_pressure_scaling(raw.get("pressure_scaling", "fixed")),
+        "pressure_scaling": resolve_pressure_scaling(raw.get("pressure_scaling", "mass")),
         "co2_scaling": resolve_co2_scaling(raw.get("co2_scaling", "mixing_ratio")),
         "x_fe": resolve_x_fe(raw.get("x_fe")),
         "extras": extras,

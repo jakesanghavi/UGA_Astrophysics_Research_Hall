@@ -30,7 +30,7 @@ from atmos_presets import (
     total_pressure_bar,
 )
 from gpp_terms import (
-    CO2VEG_MAX, T_HOT_C, T_KILL_C, plant_co2_ppmv, base_record, land_gpp_summary,
+    T_HOT_C, T_KILL_C, plant_co2_ppmv, base_record, land_gpp_summary,
     area_mean,
 )
 import sys
@@ -466,11 +466,17 @@ log_l_grid_4gyr = np.array([
 get_2gyr_logL = interp1d(mass_grid_2_gyr, log_l_grid_4gyr, kind='linear', bounds_error=False, fill_value="extrapolate")
 get_2gyr_teff = interp1d(mass_grid_2_gyr, teff_grid_4_gyr, kind='linear', bounds_error=False, fill_value="extrapolate")
 
+# A 1 M_sun star is the present-day Sun. The 4 Gyr table's 1 M_sun star has
+# 0.93 L_sun (1270 W/m2 at 1 AU) and left the 1 bar Earth near 0 C.
+SUN_TEFF_K = 5772.0
+
+
 def stellar_mass_to_temp_flux(M_star, a):
-    startemp = float(get_2gyr_teff(M_star))
-    
-    log_L = float(get_2gyr_logL(M_star))
-    L_star = (10**log_L) * lsol
+    if np.isclose(M_star, 1.0):
+        startemp, L_star = SUN_TEFF_K, lsol
+    else:
+        startemp = float(get_2gyr_teff(M_star))
+        L_star = (10**float(get_2gyr_logL(M_star))) * lsol
 
     a_m = a * 1.496e11
 
@@ -724,7 +730,6 @@ def calculate_veg(
         air_ppmv = co2_ppmv_from_params(local_params)
         plant_ppmv = plant_co2_ppmv(air_ppmv, total_pressure_bar(local_params))
         planet._edit_namelist("vegmod_namelist", "CO2VEG", str(plant_ppmv))
-        planet._edit_namelist("vegmod_namelist", "CO2VEG_MAX", str(CO2VEG_MAX))
         planet._edit_namelist("vegmod_namelist", "T_HOT", str(T_HOT_C))
         planet._edit_namelist("vegmod_namelist", "T_KILL", str(T_KILL_C))
         # Distinct nonzero seed per attempt, from OS entropy so it is independent

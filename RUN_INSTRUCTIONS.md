@@ -59,9 +59,9 @@ masses in order and parallelize the stars and HZ distances within each mass.
 Edit the constants at the top. Then `python run_model.py`.
 
 `RUN_CONFIGS` is a list. Each entry runs a full mass sweep, then the next
-entry starts. Default is four `n2` mass_only sweeps: fixed pressure, then
-mass-scaled pressure with `mixing_ratio`, `partial_pressure`, and
-`surface_area` CO2. Earth reference still runs once first (`n2`, earth
+entry starts. Default is four `n2` mass_only sweeps: mass-scaled pressure with
+`mixing_ratio`, `partial_pressure`, and `surface_area` CO2, then fixed 1 bar
+as a control. Earth reference still runs once first (`n2`, earth
 physics, fixed pressure; identical to every scaling at 1 M⊕).
 
 | Switch | Values | Effect |
@@ -78,12 +78,14 @@ Per-config optional keys: `physics_mode`, `atmos_params`, `ozone`, `run_mode`,
 
 | Key | Values | Effect |
 |---|---|---|
-| `pressure_scaling` | `"fixed"` (default) / `"mass"` | `mass`: every partial pressure × M²/R⁴, normalized to the 1 M⊕ planet (P ≈ 1.01 bar × M^0.872) |
+| `pressure_scaling` | `"mass"` (default) / `"fixed"` | `mass`: every partial pressure × M²/R⁴, normalized to the 1 M⊕ planet (P ≈ 1.01 bar × M^0.872) |
 | `co2_scaling` | `"mixing_ratio"` (default) / `"partial_pressure"` / `"surface_area"` | CO2 scales with the other gases / keeps the preset's pCO2 / scales with g (CO2 mass ∝ R²) |
+| `x_fe` | bulk iron fraction, default `0.35` (Earth-like) | radius, gravity and, with `mass` scaling, the mantle share of the air; non-default adds `_xfe025` etc. to names (`ATMOSPHERES.md`) |
 
 Gravity, radius, timestep, and (for `evolved`) leftover H/He still follow
 planet mass inside `calculate_veg`. Timestep also shrinks when surface P is
-far from 1 bar (1.5 min above 10 bar, 5 min at 6.36 mbar, then halved on
+far from 1 bar (15 min at 5 bar, 5 min at 7–9 bar, 1.5 min above 10 bar,
+5 min at 6.36 mbar, then halved on
 crash retries down to the floor).
 
 `co2` and `mars` are ~1 bar mixes. Use `venus_surface` (92 bar) or
@@ -243,9 +245,68 @@ python run_gpp_diagnostics.py --atmos venus_surface,mars_surface --masses 1 \
 
 `--preset-only` also writes `gpp_surface_knobs_plots/gpp_preset_knobs.png`.
 
-Other useful flags: `--axis mass|au|mstar`, `--hz` (three HZ distances of
-`--mstar`), `--years`, `--force` (recompute even if the JSON already has the
-point). `--physics` is one mode for every point, or a per-atmos map.
+Other useful flags: `--axis mass|au|mstar|pressure`, `--hz` (three HZ
+distances of `--mstar`), `--years`, `--force` (recompute even if the JSON
+already has the point). `--physics` is one mode for every point, or a
+per-atmos map.
+
+### Pressure at fixed mass
+
+`--axis pressure` keeps one planet mass and scales every gas in the preset by
+the same factor, so surface pressure changes and every mixing ratio (CO2 ppm
+included) stays fixed. At 1 M⊕, 0.1 bar crashes and is retried at a smaller
+timestep, which stalls the sweep, so the default starts at 0.25 bar. Records get `p_target_bar`, `area_gpp`,
+`planet_gpp_pgc_yr`, `ts_global_C` and `ts_land_area_C`.
+
+```bash
+python run_gpp_diagnostics.py --axis pressure --atmos n2 --masses 1 \
+    --pressures 0.25,0.5,1,2,3,5 --years 3 --output pressure_sweep.json --no-plot
+python plot_pressure_sweep.py pressure_sweep.json --mass-sweep .
+```
+
+On Sapelo2, `sbatch run_pressure_sweep.sh` (from `prod_job/`) runs
+0.5, 1, 3, 5, 7 and 9 bar for 30 years with all six points at once (24 cores).
+Edit `ATMOS` (`n2` or `mars`), `PHYSICS`, `X_FE` (e.g. 0.25 for
+Mars-like iron), `MASS`, `YEARS` and `PRESSURES` at the top of the script;
+the output name follows them (`pressure_sweep_mars_xfe025.json`). Copy `pressure_sweep.json`
+back and plot locally.
+
+`plot_pressure_sweep.py` writes `pressure_sweep_gpp.png` (per-area GPP, with
+the co2mix mass sweep overlaid at its own pressures) and
+`pressure_sweep_temp.png`. Between 0.1 and 2 bar the column keeps the default
+grid; above 2 bar it switches to `vtype=3` with a 50 mbar top, and above
+10 bar pressure broadening is turned off (`column_setup`), so points across
+those boundaries are not on identical model setups.
+
+`--max-minutes` (default 20) caps each point's wall-clock time across
+retries. When it runs out, the ExoPlaSim process group is killed and the point
+is recorded with `crashed` and `timed_out` set, without retrying. Production
+runs have no cap unless `EXOPLASIM_RUN_TIME_LIMIT_MIN` is set.
+
+Run from an activated `exoplasim` environment. ExoPlaSim launches
+`mpiexec` from `PATH`; another MPI (e.g. Homebrew's) first on `PATH` makes
+every run crash at startup.
+
+### Pressure with mass scaled to match
+
+`run_mass_pressure_sweep.py` inverts each target pressure through the
+mass-scaled relation to a planet mass, then runs that planet with
+`pressure_scaling="mass"`, so gravity, radius, land area and air all follow
+the mass. `--dry-run` prints the P → M → R table only.
+
+```bash
+python run_mass_pressure_sweep.py --dry-run
+python run_mass_pressure_sweep.py --pressures 0.5,1,3,5,7,9 --years 10 --max-minutes 0
+python plot_pressure_sweep.py pressure_sweep_n2_pmass_co2mix.json
+```
+
+Earth air: 3 bar is 3.5 M⊕ (1.42 R⊕), 9 bar is 12.3 M⊕ (2.03 R⊕). Masses
+outside 0.8–2 M⊕ extrapolate the Noack radius, and radii above 1.8 R⊕ are
+likely gas-rich rather than rocky; the table flags both. `--co2-scaling` and
+`--x-fe` match `RUN_CONFIGS`. Output defaults to
+`pressure_sweep_<atmos>_pmass_<co2>[_xfe..].json`. Sapelo2: `sbatch
+run_mass_pressure_sweep.sh` (same switches as `run_pressure_sweep.sh`, plus
+`CO2_SCALING`).
 
 ## Tests and smoke runs
 

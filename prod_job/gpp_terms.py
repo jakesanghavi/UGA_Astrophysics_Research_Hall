@@ -42,17 +42,19 @@ COLUMN_RECORD_KEYS = (
 # SIMBA / landmod constants (mks). Keep in sync with plasim_patches/simba.f90.
 RLUE = 3.4e-10          # kg C / J  (epsilon_luemax)
 CO2_REF = 360.0         # ppmv
-CO2_COMP = 0.0          # ppmv
-CO2_SENS = 0.3          # Harvey 1989 beta factor
+# C3 net photosynthesis vs CO2 (non-rectangular hyperbola fit to Allen &
+# Prasad 2004 Fig. 1); β is its ratio to the 360 ppm value.
+CO2_COMP = 46.5         # ppmv, C3 compensation point
+CO2_SAT = 900.0         # ppmv, β held constant above (end of the measured curve)
+C3_ALPHA = 0.1796
+C3_AMAX = 71.94
+C3_THETA = 0.6463
 T_CRIT_C = 5.0          # deg C, thaw ramp
 T_HOT_C = 35.0          # deg C, start of high-T decline
 T_KILL_C = 45.0         # deg C, GPP = 0
-CO2VEG_MAX = 1000.0     # Earth-equivalent ppmv plant-CO2 clamp
 P_EARTH_BAR = 1.011     # PlaSim's Earth surface pressure (psurf_earth in simba.f90)
-BETA_MAX = None         # no β cap; the plant-CO2 clamp bounds β at 1.31
 TMELT = 273.15          # K
 K_VEG = 0.5             # Beer's-law extinction
-CO2_ZERO = 1.0e-8       # Fortran branch: no CO2 => zbeta = 0
 
 LIGHT_FACTORS = ("beta", "fT", "fPAR", "SWdn")
 # Prescribed 6.11 lever (from the run config) plus leftover in vegppw. Plant
@@ -63,33 +65,27 @@ WATER_BUDGET_TERMS = WATER_PRESET_FACTORS + (WATER_CLIMATE_TERM,)
 RATE_FIELDS = ("gppl", "gppw", "gpp")
 
 
-def plant_co2_ppmv(co2_ppmv, p_surf_bar=P_EARTH_BAR, co2veg_max=CO2VEG_MAX):
+def plant_co2_ppmv(co2_ppmv, p_surf_bar=P_EARTH_BAR):
     """CO2 seen by SIMBA photosynthesis, as an Earth-equivalent mixing ratio.
 
     Leaves respond to CO2 partial pressure, but SIMBA's constants (360 ppm
-    reference, clamp) are fit at ~1 bar. Passing ppmv * P / P_earth gives
-    the mixing ratio Earth would need for the same partial pressure, then
-    clamps it.
+    reference, C3 curve) are in ppm at ~1 bar. ppmv * P / P_earth is the
+    mixing ratio Earth would need for the same partial pressure.
     """
-    equivalent = max(float(co2_ppmv), 0.0) * float(p_surf_bar) / P_EARTH_BAR
-    return min(equivalent, float(co2veg_max))
+    return max(float(co2_ppmv), 0.0) * float(p_surf_bar) / P_EARTH_BAR
 
 
-def beta_co2(co2_ppmv, co2veg_max=CO2VEG_MAX, beta_max=BETA_MAX):
-    """Harvey β from Earth-equivalent plant CO2. Floor 0; beta_max caps it if set."""
-    co2 = plant_co2_ppmv(co2_ppmv, co2veg_max=co2veg_max)
-    if co2 < CO2_ZERO:
-        return 0.0
-    denom = CO2_REF - CO2_COMP
-    if denom <= 0.0:
-        return 0.0
-    argument = (co2 - CO2_COMP) / denom
-    if argument <= 0.0:
-        return 0.0
-    beta = max(0.0, 1.0 + CO2_SENS * math.log(argument))
-    if beta_max is not None:
-        beta = min(float(beta_max), beta)
-    return float(beta)
+def c3_rate(co2_ppmv):
+    """C3 net leaf photosynthesis in Allen & Prasad's units (c3_rate in simba.f90)."""
+    x = max(0.0, float(co2_ppmv) - CO2_COMP)
+    b = C3_ALPHA * x + C3_AMAX
+    disc = max(0.0, b * b - 4.0 * C3_THETA * C3_ALPHA * x * C3_AMAX)
+    return (b - math.sqrt(disc)) / (2.0 * C3_THETA)
+
+
+def beta_co2(plant_ppmv):
+    """β from Earth-equivalent plant CO2: 0 below CO2_COMP, 1 at 360, flat above CO2_SAT."""
+    return float(c3_rate(min(float(plant_ppmv), CO2_SAT)) / c3_rate(CO2_REF))
 
 
 def f_temperature(ts_k, t_hot=T_HOT_C, t_kill=T_KILL_C):

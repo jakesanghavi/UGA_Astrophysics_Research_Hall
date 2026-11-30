@@ -14,7 +14,7 @@ RUN_MODE = "mass_only"
 # Sequence of atmosphere sweeps. Each entry is an atmos name or a dict:
 #   atmos_type (required)
 #   run_mode, physics_mode, atmos_params, ozone  (optional)
-#   pressure_scaling: "fixed" (default) or "mass" (P ~ M^2/R^4)
+#   pressure_scaling: "mass" (default, P ~ M^2/R^4) or "fixed" (1 bar control)
 #   co2_scaling: "mixing_ratio" (default), "partial_pressure", "surface_area"
 #   rotationperiod, synchronous, obliquity, extras, ...  (optional configure())
 # Omitted physics_mode / ozone: other + no ozone for CO2 mixes; earth + ozone
@@ -25,10 +25,10 @@ RUN_MODE = "mass_only"
 #   RUN_CONFIGS = ["co2", "mars"]
 #   RUN_CONFIGS = [{"atmos_type": "n2", "run_mode": "mass_only"}]
 RUN_CONFIGS = [
-    {"atmos_type": "n2"},
     {"atmos_type": "n2", "pressure_scaling": "mass", "co2_scaling": "mixing_ratio"},
     {"atmos_type": "n2", "pressure_scaling": "mass", "co2_scaling": "partial_pressure"},
     {"atmos_type": "n2", "pressure_scaling": "mass", "co2_scaling": "surface_area"},
+    {"atmos_type": "n2", "pressure_scaling": "fixed"},
 ]
 
 # Fixed star/orbit used for the Earth reference and for "mass_only" runs.

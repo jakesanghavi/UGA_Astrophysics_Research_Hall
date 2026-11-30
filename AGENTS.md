@@ -81,14 +81,15 @@ runtime, is committed, so no copy step is needed.)
 
 `run_model.py` has `RUN_MODE` and a `RUN_CONFIGS` list. Each list entry is one
 atmosphere sweep; they run in order (default: four `n2` mass_only sweeps,
-fixed pressure then mass-scaled pressure with each CO2 scaling; see
-`ATMOSPHERES.md` "Surface pressure").
+mass-scaled pressure with each CO2 scaling, then fixed 1 bar as a control;
+see `ATMOSPHERES.md` "Surface pressure").
 
 - `"normal"` — the full sweep over stellar masses (`MSTARS`) and each star's
   habitable-zone distances. Output: `16cpus_test_<mass>_normal_<atmos>.json`
   (plus `_<physics>` when physics is not earth).
 - `"mass_only"` — vary planet mass only; every planet sits at 1 AU around a
-  1 solar-mass star. Output: `16cpus_test_<mass>_massonly_<atmos>.json`.
+  1 solar-mass star, which is the present-day Sun (1 L☉, 5772 K, 1361 W/m²;
+  other stellar masses use the 4 Gyr table in `model_helpers.py`). Output: `16cpus_test_<mass>_massonly_<atmos>.json`.
   Non-default scaling adds `_pmass_co2mix` / `_pmass_co2pp` / `_pmass_co2area`
   (or `_pfix_...`).
 
@@ -174,11 +175,14 @@ zero-vegetation result (`[0.0, 0.0, ...]`). On a rerun, successfully-computed
 points are skipped but `null` (crashed) points are re-attempted.
 
 As a more deterministic stability aid, `calculate_veg` also scales the model
-timestep down with surface gravity (`BASE_TIMESTEP_MIN * g/g_earth`) and with
-how far surface pressure is from 1 bar (identity between 0.1 and 2 bar; 5 min
-at 6.36 mbar; 1.5 min above 10 bar). Retries halve it again. The step is
+timestep down by the stricter of surface gravity (`g/g_earth`) and surface
+pressure (identity between 0.5 and 3 bar; sqrt(P/0.5) below 0.5 bar, so 30 min
+at 0.25 bar and Earth gravity; 5 min at 6.36 mbar; (3/P)^2 from 3 to 10 bar,
+so 15 min at 5 bar and 5 min at 7 and 9 bar; 1.5 min above 10 bar).
+The smaller factor is used, not the product, so mass-scaled low-mass planets
+keep their g-scaled step. Retries halve it again. The step is
 snapped to the largest 1440-minute-day divisor within 10% above the target
-(so 1 M⊕, g = 9.62, keeps 45 min) and floored at `MIN_TIMESTEP_MIN` (3 min),
+(so 1 M⊕, g = 9.78, keeps 45 min) and floored at `MIN_TIMESTEP_MIN` (3 min),
 or at the thick-column step if that is lower. Low-g needs a
 finer step because scale height and the surface-flux lowest-layer height both
 go as 1/g. Extreme P needs a finer step because PlaSim's 45 min default is
@@ -191,7 +195,7 @@ stays 50 mbar with `vtype=3` so the photosphere is still in the column.
 Above 10 bar the column also gets 20 layers and a VIRA-like starting profile
 (`TGR`/`DTROP`/`ALR`), following the LMD Venus GCM, and a 2 m top soil layer
 (`DZTOP`). Without `DZTOP` the explicit land surface temperature step
-overshoots under the dense air and `venus_surface` crashes after ~3 days. Dry mixes set `drycore`. Orography is not flattened: ExoPlaSim 3.4.2's
+overshoots under the dense air and `venus_surface` crashes after ~3 days. Dry mixes outside 0.05–10 bar set `drycore`. Orography is not flattened: ExoPlaSim 3.4.2's
 `orography=` writes `OROSCALE` into a namelist PlaSim does not read, which
 crashes the run.
 

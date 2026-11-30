@@ -80,6 +80,13 @@ def pressure_ticks(ax, pressures):
     ax.set_xlim(0, max(pressures) * 1.05)
 
 
+def series_label(records):
+    masses = {round(rec["mass_ratio"], 3) for rec in records}
+    if len(masses) == 1:
+        return rf"{masses.pop():g} $M_\oplus$, pressure varied"
+    return r"Mass set by pressure (mass-scaled)"
+
+
 def plot_gpp(records, mass_points, outfile):
     ref = reference_record(records)
     pressures = [rec["p_target_bar"] for rec in records]
@@ -88,7 +95,7 @@ def plot_gpp(records, mass_points, outfile):
     ax.axhline(1.0, color=REF_LINE, lw=1, zorder=0)
     ax.plot(pressures, [rec["area_gpp"] / ref["area_gpp"] for rec in records],
             color=SERIES[0], lw=2, marker="o", ms=6, markeredgecolor=SURFACE,
-            markeredgewidth=1.2, zorder=3, label=r"1 $M_\oplus$, pressure varied")
+            markeredgewidth=1.2, zorder=3, label=series_label(records))
     if mass_points:
         mass_ref = min(mass_points, key=lambda point: abs(point[2] - 1.0))[1]
         ax.plot([p for p, _, _ in mass_points], [g / mass_ref for _, g, _ in mass_points],
@@ -113,7 +120,7 @@ def plot_total(records, outfile):
     style_axes(ax)
     ax.plot(pressures, [rec["planet_gpp_pgc_yr"] for rec in records],
             color=SERIES[0], lw=2, marker="o", ms=6, markeredgecolor=SURFACE,
-            markeredgewidth=1.2, zorder=3, label=r"1 $M_\oplus$, pressure varied")
+            markeredgewidth=1.2, zorder=3, label=series_label(records))
     pressure_ticks(ax, pressures)
     ax.set_ylim(bottom=0)
     ax.set_ylabel(r"Whole-planet GPP [Pg C yr$^{-1}$]")
