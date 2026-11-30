@@ -38,12 +38,18 @@ real, parameter :: cveg_k    =  0.5               ! conversion LAI
 real, parameter :: cveg_l    =  0.25              ! LAI-biomass relationship
 real, parameter :: ct_crit   =  5.0               ! for temp limit function
 
-!* beta factor defined as GPP  = (1 + beta ln(C/C0))
-!  beta  = 0.3-0.6, C0 = 360ppm - Harvey 1989
+!* beta: C3 net leaf photosynthesis vs CO2 relative to 360 ppm. Non-rectangular
+!  hyperbola in (C - co2_comp) fit to Allen & Prasad (2004) Fig. 1: zero at
+!  the compensation point, x1.39 at 700 ppm, x1.50 at 900 ppm. Held constant
+!  above co2_sat, the end of the measured curve. Only the ratio is used, so
+!  c3_alpha and c3_amax keep the figure's units (umol m-2 s-1, per ppm).
 
 real, parameter :: co2_ref   = 360.     ! co2 reference concentration in ppm
-real, parameter :: co2_comp  = 0.       ! light compensation point in ppm
-real, parameter :: co2_sens  = 0.3      ! beta factor
+real, parameter :: co2_comp  = 46.5     ! C3 CO2 compensation point in ppm
+real, parameter :: co2_sat   = 900.     ! beta constant above this [ppm]
+real, parameter :: c3_alpha  = 0.1796   ! initial slope
+real, parameter :: c3_amax   = 71.94    ! asymptote
+real, parameter :: c3_theta  = 0.6463   ! curvature
 
 real            :: cveg_e               ! forest cover conversion
 real            :: cveg_g               ! soil cover conversion
@@ -70,8 +76,8 @@ real            :: rinidsc   = 1.0      ! initial value for dsc(:)
 real            :: rinidmr   = 2.0      ! initial value for dmr(:)
 real            :: rinisoil  = 0.0      ! initial value for dcsoil(:)
 real            :: riniveg   = 0.0      ! initial value for dcveg(:)
-real            :: co2veg    = -1.0     ! plant CO2 [ppmv]; <0 => min(co2, co2veg_max)
-real            :: co2veg_max= 1000.0   ! clamp for plant CO2 when co2veg < 0
+real            :: co2veg    = -1.0     ! plant CO2 [ppmv]; <0 => radmod co2
+real, parameter :: psurf_earth = 101100. ! [Pa] PlaSim's Earth surface pressure
 real            :: t_hot     = 35.0     ! start of high-T decline [deg C]
 real            :: t_kill    = 45.0     ! GPP = 0 above this [deg C]
 
@@ -134,7 +140,7 @@ use vegmod
 implicit none
 
 namelist/vegmod_nl/ncveg,forgrow,rinidagg,rinidsc,rinidmr,rinisoil &
-                  ,riniveg,co2veg,co2veg_max,t_hot,t_kill
+                  ,riniveg,co2veg,t_hot,t_kill
 
 if (mypid == NROOT) then 
    open(12,file=vegmod_namelist)
@@ -157,7 +163,6 @@ call mpbcr(rinidmr)
 call mpbcr(rinisoil)
 call mpbcr(riniveg)
 call mpbcr(co2veg)
-call mpbcr(co2veg_max)
 call mpbcr(t_hot)
 call mpbcr(t_kill)
 
@@ -330,6 +335,7 @@ subroutine vegstep
 use vegmod
 implicit none
 real :: zco2p
+real :: c3_rate
 real :: ztc
 
 ! Initialization and copy of puma fields needed
@@ -341,14 +347,9 @@ cveg_g = atan(-cveg_f)   ! soil cover
 if (co2veg >= 0.0) then
    zco2p = co2veg
 else
-   zco2p = min(co2, co2veg_max)
+   zco2p = co2
 endif
-if (zco2p .lt. 1.0e-8) then
-  zbeta = 0.0
-else
-  zbeta  = max(0.,1.+co2_sens*log((zco2p-co2_comp)/(co2_ref-co2_comp)))
-endif
-zbeta = min(1.0, zbeta)
+zbeta = c3_rate(min(zco2p, co2_sat)) / c3_rate(co2_ref)
   
 ! Following plasim arrays are used but not modified
 ! -------------------------------------------------
@@ -406,7 +407,11 @@ do jhor = 1 , NHOR
     if (zco2p .lt. 1.0e-8) then
       zgppw = 0.
     else
-      zgppw = co2conv * dp(jhor) * zveg * (-devap(jhor)) / zvpd * (0.3 * zco2p)
+      ! zco2p is the Earth-equivalent ppmv of the global-mean CO2 partial
+      ! pressure (set from Python as CO2VEG), so dp/psurf keeps only the local
+      ! (orography) pressure variation; it reduces to dp * ppmv at Earth.
+      zgppw = co2conv * dp(jhor) * (psurf_earth / psurf) * zveg * (-devap(jhor)) &
+            / zvpd * (0.3 * zco2p)
     endif
     zgppw = min(1.0,max(0.0,zgppw)) ! limit to range (0..1)
 
@@ -538,3 +543,19 @@ endif
 
 return
 end subroutine vegstep
+
+!=========!
+! C3_RATE !
+!=========!
+
+real function c3_rate(pco2)
+use vegmod
+implicit none
+real, intent(in) :: pco2
+real :: zx, zb
+
+zx = max(0.0, pco2 - co2_comp)
+zb = c3_alpha * zx + c3_amax
+c3_rate = (zb - sqrt(max(0.0, zb*zb - 4.0*c3_theta*c3_alpha*zx*c3_amax))) &
+        / (2.0 * c3_theta)
+end function c3_rate

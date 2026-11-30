@@ -20,7 +20,8 @@ Omitted `physics_mode` is `other` for CO2-dominated presets (`co2`, `mars`,
 (`rotationperiod=1`, `synchronous=False`) is always written unless the entry
 overrides it.
 
-Default `RUN_CONFIGS` is `venus_surface` then `mars_surface`.
+Default `RUN_CONFIGS` is four `n2` mass_only sweeps (mass-scaled pressure
+with each CO2 scaling, then fixed 1 bar as a control).
 
 One `model_helpers.py` serves every mix. `model_helpers_n2.py` and
 `model_helpers_co2.py` are gone.
@@ -29,7 +30,7 @@ Every run writes an Earth reference first: 1 M⊕ at 1 AU around 1 M⊙ with
 `n2` + earth physics → `earth_reference.json`.
 
 `EXOPLASIM_ATMOS` and `EXOPLASIM_PHYSICS` override the same defaults from
-the environment.
+the environment. Without them the fallback mix is `n2` with earth physics.
 
 ## Composition vs physics
 
@@ -78,9 +79,8 @@ Venus vs Mars a composition comparison, not a 92 bar vs 6 mbar leap.
 `venus_surface` and `mars_surface` are opt-in; they are not production
 defaults and are not aliases of `venus` / `mars`.
 
-Default `RUN_CONFIGS` in `run_model.py`: `venus_surface` then `mars_surface`
-(each with `other` physics and ozone off). Earth reference is still `n2` +
-earth physics.
+`venus_surface` / `mars_surface` sweeps use `other` physics and ozone off.
+Earth reference is still `n2` + earth physics.
 
 ### Output file tags
 
@@ -88,9 +88,115 @@ So two regimes do not overwrite the same JSON:
 
 - `_normal_<atmos>` or `_massonly_<atmos>` when physics is earth
 - `_normal_<atmos>_<physics>` / `_massonly_<atmos>_<physics>` otherwise
+- plus `_pfix|_pmass` and `_co2mix|_co2pp|_co2area` unless the scaling is
+  fixed pressure with `mixing_ratio` CO2
 
 `plot_veg_by_params.py` still reads the old `_massonly2` / `_massonly`
 names as `n2` + earth. Non-T21 files get `_Txx` before `.json`.
+
+## Surface pressure
+
+Surface pressure is the sum of the partial pressures (bar). ExoPlaSim
+writes that sum to `PSURF`. A run config without `pressure_scaling` gets `"mass"`. With
+`pressure_scaling="fixed"` every planet mass gets the preset's pressure (1.01 bar for `n2` / `evolved`).
+`PRESSURE_FRACTION` in `model_helpers.py` scales all partial pressures by
+one global factor; it is 1.
+
+Radius is Noack & Lasbleis (2020) Eq. 5, R = (7030 − 1840 X_Fe) M^0.282 km,
+with X_Fe the bulk iron weight fraction. `X_fe = 0.35` (with a mantle iron
+number of 0.1) is their Earth-like case and gives 6386 km at 1 M⊕; their
+core is pure iron, so the matching core mass fraction is ~0.29–0.30, not
+Earth's 0.325 (which includes light elements). The fit covers 0.8–2 M⊕;
+lighter planets are extrapolated (Mars-like X_Fe = 0.25 gives ~3500 km at
+0.107 M⊕ vs Mars's 3390 km).
+
+Fixed pressure means the amount of air changes with mass. Column mass is
+P/g; total atmosphere is P·4πR²/g.
+
+| Mass (M⊕) | g (m/s²) | column vs Earth | total vs Earth | atm / planet mass vs Earth |
+|---|---|---|---|---|
+| 0.1 | 3.58 | 2.7× | 0.75× | 7.5× |
+| 0.5 | 7.23 | 1.4× | 0.92× | 1.8× |
+| 1.0 | 9.78 | 1.0× | 1.0× | 1.0× |
+| 2.0 | 13.23 | 0.74× | 1.10× | 0.55× |
+
+`pressure_scaling="mass"` ties the atmosphere to the rocky mantle,
+M_atm ∝ M (1 − CMF) (Steinmeyer et al. 2026; Kopparapu et al. 2014 scale
+background N2 with planet mass). Then P = M_atm·g/(4πR²);
+`atmosphere_scale_factors` multiplies every partial pressure by
+M²·(R₁/R)⁴·(1 − CMF)/(1 − CMF₁), normalized to the Earth-like 1 M⊕ planet
+(Noack radius 1.001 R⊕), so 1 M⊕ keeps the preset. With Earth-like iron and
+R ∝ M^0.282 this is P ≈ 1.01 bar × M^0.872.
+
+`x_fe` (run config key, `--x-fe` on `run_gpp_diagnostics.py`) sets the bulk
+iron fraction, 0.15–0.8, default 0.35. A higher value gives a smaller, denser
+planet (stronger gravity) and, with `pressure_scaling="mass"`, less air
+because there is less mantle: at 1 M⊕, x_fe = 0.45 gives 0.96 bar and
+x_fe = 0.25 gives 1.04 bar. Non-default values add `_xfe045` etc. to file and
+workdir names.
+
+`co2_scaling` then sets CO2 on top of that (preset pCO2 = 400 µbar):
+
+| Mass (M⊕) | P (bar) | `mixing_ratio` pCO2 / ppmv | `partial_pressure` | `surface_area` |
+|---|---|---|---|---|
+| 0.1 | 0.136 | 54 µbar / 396 | 400 µbar / 2942 | 147 µbar / 1080 |
+| 0.25 | 0.302 | 119 / 396 | 400 / 1325 | 219 / 725 |
+| 0.5 | 0.552 | 219 / 396 | 400 / 725 | 296 / 536 |
+| 1.0 | 1.010 | 400 / 396 | 400 / 396 | 400 / 396 |
+| 2.0 | 1.849 | 732 / 396 | 400 / 216 | 541 / 293 |
+
+`surface_area` assumes CO2 mass ∝ R², so pCO2 = M_CO2·g/(4πR²) ∝ g
+(≈ M^0.436). These are alternative CO2 inventory assumptions, not
+predictions of a carbon-silicate cycle.
+
+Plants respond to CO2 partial pressure, so SIMBA gets an Earth-equivalent
+mixing ratio: air ppmv × P / 1.011 bar (PlaSim's Earth `psurf`). Both the
+light-limited β and the water-limited term use it. In
+partial-pressure terms `partial_pressure` is the same 400 µbar for plants at
+every mass, while `mixing_ratio` gives small planets less CO2 (54 µbar at
+0.1 M⊕) and large ones more.
+
+Mass-scaled Earth air stays above 0.1 bar down to 0.1 M⊕, so every mass
+uses the default vertical grid (`COLUMN_NEAR_EARTH_BAR = (0.1, 2.0)`).
+
+## H/He envelope (`evolved`)
+
+As of 2026-10-30 the envelope has no effect on the climate. Every mass
+gets 1e-13 to 1e-12 bar of H2 + He, so `evolved` runs are effectively `n2`
+runs. The causes:
+
+- Core-powered loss in `atm_mass_frac.evolve_atmosphere` reduces to
+  `eta * M_atm / t_KH`, and `t_KH` depends only on M_atm/M_c. Every mass
+  ends at M_atm/M_c = 1.94e-3 at 4.5 Gyr (81% of the initial 1% lost).
+- `photoevaporation_rate_paper` uses the Picogna et al. (2019) wind
+  profile, which describes X-ray winds from protoplanetary disks, times the
+  planet cross-section. It removes ~1e-16 of the envelope. Planetary escape
+  is usually energy-limited, `eps * pi * R_p**3 * F_XUV / (G * M_p)`.
+- The Bondi limit (`t_cool >= t_Bondi` stops core-powered loss) is
+  commented out. With it on, nothing is lost at 1 AU and every planet keeps
+  M_atm/M_c = 0.01.
+- `core_radius_noack` in `atm_mass_frac.py` takes kg but is passed Earth
+  masses, so R_c is ~1 m. R_c cancels in the loss rate, so results are
+  unaffected.
+- `calculate_veg` divides the core mass by `mass_ratio` before
+  `calc_f_ret_big_rcb` (eq. 28, apparently Ginzburg et al. 2016), so f_ret
+  uses a core of CMF·M⊕ for every planet: 1.8e-11 at all masses. With the
+  core scaled to the planet it runs from 3e-17 (0.1 M⊕) to 1.7e-7
+  (2 M⊕). `vegetation_modeling/h_he_retention.py` normalized f_ret to its
+  value at 2 M⊕; production does not.
+- f_ret multiplies the evolved M_atm/M_c. Both are envelope mass fractions.
+  f_ret describes the envelope left after disk dispersal and belongs in
+  the initial condition, not as a factor on the end state.
+- The pressure `G * M_p * M_env / (4 * pi * R_p**4)` is in Pa and is
+  multiplied by `1e-10`. Pa→bar is `1e-5`.
+
+With correct units and no f_ret factor, 1.94e-3 of the core mass gives
+~70 bar (0.1 M⊕) to ~1000 bar (2 M⊕) of H/He. Those are sub-Neptunes that
+ExoPlaSim cannot run. The planned rebuild uses f_ret (or a cited
+post-dispersal fraction) as the starting envelope, energy-limited XUV
+escape, a decision on the Bondi limit, and correct units. Masses that keep
+an envelope are classed as not Earth-like; masses that lose it get an
+Earth-like secondary atmosphere and a GPP run.
 
 ## SIMBA
 
@@ -118,18 +224,27 @@ mixing-ratio identity, not a fertilization measurement.
 The patch splits the two:
 
 - Radiation still uses radmod `co2` (the real air mixing ratio).
-- Photosynthesis uses `zco2p = min(air CO2, 1000 ppm)` unless `CO2VEG` is
-  set explicitly in the namelist (`CO2VEG >= 0` overrides the clamp).
+- Photosynthesis uses `zco2p = CO2VEG`, which `calculate_veg` sets to
+  air ppmv × P / 1.011 bar (`gpp_terms.plant_co2_ppmv`): the mixing ratio
+  Earth would need for the same CO2 partial pressure. With `CO2VEG < 0` the
+  Fortran falls back to the air CO2.
+- The water-limited term is `zgppw ∝ dp · (psurf_earth / psurf) · zco2p`:
+  `zco2p` already carries the global-mean pressure, so `dp / psurf` keeps
+  only the local (orography) variation. At Earth pressure this is the
+  unpatched `dp × ppmv`.
 
-1000 ppm is a plant-CO2 clamp for the water-limited term (`zgppw ∝ zco2p`).
-Harvey β is then capped at 1.0 (the 360 ppm reference). Earth at 330 ppm
-stays β ≈ 0.97. High-CO2 mixes cannot get a fertilization bonus above
-Earth; low CO2 can still drop β below 1 and to 0 near 13 ppm.
+β replaces Harvey's `1 + 0.3 ln(C / 360)` with C3 net leaf photosynthesis
+relative to 360 ppm: a non-rectangular hyperbola in (C − 46.5 ppm) fit to
+Allen & Prasad (2004) Fig. 1 (`c3_rate` in `simba.f90`,
+`gpp_terms.beta_co2`). β is 0 at or below the 46.5 ppm compensation point,
+0.60 at 200 ppm, 1.03 at the Earth mix, 1.39 at 700 ppm, and is held at its
+900 ppm value (1.50), the end of the measured curve. C3 plants make about
+77% of land GPP (Still et al. 2003), so C4 is not modelled. Plant CO2 has no
+clamp: the water-limited term stays linear in CO2 (water-use efficiency),
+and `GPP = min(GPP_light, GPP_water)` bounds it.
 
-Namelist (written after `configure`): `CO2VEG`, `CO2VEG_MAX`, `T_HOT`,
-`T_KILL`. Fortran defaults: `CO2VEG = -1` (use the clamp),
-`CO2VEG_MAX = 1000`, `T_HOT = 35`, `T_KILL = 45`. β cap 1.0 is in
-`vegstep`, not the namelist.
+Namelist (written after `configure`): `CO2VEG`, `T_HOT`, `T_KILL`. Fortran
+defaults: `CO2VEG = -1` (use air CO2), `T_HOT = 35`, `T_KILL = 45`.
 
 ### Temperature
 
@@ -159,13 +274,33 @@ Earth / Venus-like / Mars-like comparison (1-bar mixes, 1 year):
 ```
 python run_gpp_diagnostics.py --atmos n2,co2,mars --masses 1,1.5 --years 1 \
     --physics n2=earth,co2=other,mars=other
-python plot_gpp_diagnostics.py
 ```
 
-It records land-mean β, f(T), fPAR, SW↓, GPP_light, GPP_water, and `Δln` of
-those vs an Earth-like reference.
+JSON goes to `gpp_diag.json`; PNGs to `gpp_diag_plots/` (`--no-plot` skips
+PNGs). Replot with `python plot_gpp_diagnostics.py`.
 
-β in that output is the **plant** (clamped) value. `co2_ppmv` is the air
+It records land-mean β, f(T), fPAR, SW↓, GPP_light (`vegppl`), GPP_water
+(`vegppw`), and GPP (`veggpp` = instantaneous min of the two). Plots:
+
+- existing light-factor panels (live GPP only)
+- `gpp_rates_by_atmos.png` / `gpp_rate_regime_bars.png`: light, water, and
+  min on the same axes per mix (crashed points omitted)
+- `gpp_dln_attribution.png`: Δln of the light factors vs an n2 reference
+- `gpp_water_dln_attribution.png`: Δln(`vegppw`) split into prescribed `P`
+  and plant CO2 plus a climate leftover (ET / VPD / cover / averaging).
+  That leftover is not a reconstruction of PlaSim eq. 6.11 from time means.
+  Crashed / preset-only rows still show Δln P and Δln plant CO2; leftover
+  is blank. `*` on the label.
+- `gpp_preset_knobs.png`: P, pCO2, air CO2, plant CO2, β, timestep P-factor,
+  modeltop, mmw. Earth (`n2`) is a green X. `plot_gpp_diagnostics.py`
+  attaches Earth on the same (mass, M*, AU) grid when it is missing.
+  `--surface-stubs` also attaches `venus_surface` / `mars_surface`
+  preset-only records, so 92 bar / 6.36 mbar knobs plot without a GCM year.
+
+`--preset-only` on `run_gpp_diagnostics.py` writes the same mix/column
+fields with no ExoPlaSim, then the PNGs. Default `--atmos` is `n2`.
+
+β in that output is the **plant** value. `co2_ppmv` is the air
 mixing ratio; `co2veg_ppmv` is what SIMBA used.
 
 Annual-mean of a product is not the product of annual means, so a
@@ -180,12 +315,25 @@ reconstructed `GPP_light` from time-averaged factors will not match
   for 92 bar / 6.36 mbar.
 - Surface-P columns get extra configure knobs; ~1 bar mixes are unchanged.
   `mars_surface` pins `modeltop` to 5% of P (`vtype=4`) so the lid is above
-  the 6.36 mbar surface, and sets `orography=0` (Earth mountains vs a thin
-  column). `venus_surface` keeps the lid at Earth's 50 mbar with `vtype=3`
-  (pseudolog) so the ~1 bar CO2 photosphere stays in the 10-layer domain; a
-  5% top would sit at 4.6 bar and cut that off. Dry mixes (`pH2O=0`) set
-  `drycore`. Extreme columns use 8-byte precision, turn off pressure
-  broadening, add `physicsfilter="gp|exp|sp"`, and start at a ~3–5 min
-  timestep instead of 45 min.
+  the 6.36 mbar surface. Earth orography stays: ExoPlaSim 3.4.2's
+  `orography=` writes `OROSCALE` into `landmod_namelist`, which PlaSim does
+  not declare, so the run dies on startup. `venus_surface` keeps the lid at
+  Earth's 50 mbar with `vtype=3` (pseudolog) so the ~1 bar CO2 photosphere
+  stays in the domain; a 5% top would sit at 4.6 bar and cut that off. Dry
+  mixes (`pH2O=0`) outside 0.05–10 bar set `drycore`. Extreme columns use 8-byte precision, turn
+  off pressure broadening, and add `physicsfilter="gp|exp|sp"`.
+- Thick columns (> 10 bar) follow the LMD Venus GCM (Lebonnois et al. 2010,
+  2016): 20 layers instead of 10, a 1.5 min step, and a VIRA-like starting
+  profile (`TGR=735 K`, `ALR=7.8 K/km`, `DTROP=60 km`) instead of PlaSim's
+  288 K Earth profile. `ALR` only sets that reference profile. The LMD model
+  also makes CO2 heat capacity depend on temperature; PlaSim keeps a fixed
+  `akap`, which is not patched here. Thin columns start at 5 min.
+- Thick columns also set `DZTOP=2` m (top soil layer, default 0.2 m).
+  PlaSim steps land surface temperature explicitly in the atmospheric heat
+  flux; at 92 bar the sensible heat flux reached ~1.8 MW/m2 against a 0.2 m
+  layer, overshot the air temperature, oscillated to negative kelvin, and
+  crashed in `mkstress` (`fluxmod.f90`) after ~2,800 steps. With 2 m the run
+  is stable. The ground and ocean still start at Earth temperatures, so the
+  column needs years to adjust.
 - PlaSim + SIMBA is not bit-reproducible run to run. Compare distributions,
   not exact GPP.

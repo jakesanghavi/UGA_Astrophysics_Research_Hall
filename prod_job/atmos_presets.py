@@ -4,6 +4,7 @@ Composition (`atmos_type`) and thermodynamics (`physics_mode`) are separate.
 See ATMOSPHERES.md.
 """
 
+import math
 import os
 import re
 
@@ -51,7 +52,7 @@ EARTHLIKE_GASES = {
     "pHe": 5.24e-6,
     "pN2": 0.78084,
     "pO2": 0.20946,
-    "pCO2": 330.0e-6,
+    "pCO2": 400.0e-6,
     "pAr": 9.34e-3,
     "pNe": 18.18e-6,
     "pKr": 1.14e-6,
@@ -139,10 +140,24 @@ PRESETS = {
     },
 }
 
-# GPP-diagnostic default grid: the original three knobs, not mars / surface-P.
-ATMOS_TYPES = ("evolved", "n2", "co2")
+# GPP-diagnostic default grid: Earth air only. Other mixes via --atmos.
+ATMOS_TYPES = ("n2",)
 PRESET_ALIASES = {"earth": "n2", "venus": "co2"}
 PHYSICS_MODES = ("earth", "mars", "other")
+
+# How surface pressure and CO2 change with planet mass (RUN_CONFIGS keys
+# pressure_scaling / co2_scaling). See ATMOSPHERES.md "Surface pressure".
+#   fixed: every mass keeps the preset's partial pressures.
+#   mass:  atmospheric mass is a fixed fraction of planet mass (Kopparapu et
+#          al. 2014), so P scales as M^2 / R^4, normalized to 1 M_earth.
+PRESSURE_SCALINGS = ("fixed", "mass")
+#   mixing_ratio:     CO2 scales with the other gases (constant ppmv).
+#   partial_pressure: CO2 keeps the preset's partial pressure.
+#   surface_area:     CO2 mass scales with R^2, so pCO2 scales with g.
+CO2_SCALINGS = ("mixing_ratio", "partial_pressure", "surface_area")
+_PRESSURE_TOKENS = {"fixed": "pfix", "mass": "pmass"}
+_CO2_TOKENS = {"mixing_ratio": "co2mix", "partial_pressure": "co2pp", "surface_area": "co2area"}
+DEFAULT_SCENARIO = ("fixed", "mixing_ratio")
 
 
 def resolve_atmos_type(atmos_type):
@@ -152,6 +167,36 @@ def resolve_atmos_type(atmos_type):
         known = list(PRESETS) + list(PRESET_ALIASES)
         raise ValueError(f"Unknown atmos_type {atmos_type!r}; expected one of {known}")
     return key
+
+
+def resolve_pressure_scaling(name):
+    if name not in PRESSURE_SCALINGS:
+        raise ValueError(f"Unknown pressure_scaling {name!r}; expected one of {PRESSURE_SCALINGS}")
+    return name
+
+
+def resolve_co2_scaling(name):
+    if name not in CO2_SCALINGS:
+        raise ValueError(f"Unknown co2_scaling {name!r}; expected one of {CO2_SCALINGS}")
+    return name
+
+
+def scale_partial_pressures(params, pressure_factor, gravity_factor, co2_scaling="mixing_ratio"):
+    """Scale every partial pressure by pressure_factor, then set pCO2 per co2_scaling.
+
+    gravity_factor is g / g(1 M_earth); surface_area scaling uses it because
+    p = M_CO2 g / (4 pi R^2) and M_CO2 is proportional to R^2.
+    """
+    co2_scaling = resolve_co2_scaling(co2_scaling)
+    p_co2 = float(params.get("pCO2", 0.0) or 0.0)
+    for key in GAS_KEYS:
+        if key in params:
+            params[key] = float(params[key] or 0.0) * pressure_factor
+    if co2_scaling == "partial_pressure":
+        params["pCO2"] = p_co2
+    elif co2_scaling == "surface_area":
+        params["pCO2"] = p_co2 * gravity_factor
+    return params
 
 
 def resolve_physics_mode(physics_mode):
@@ -166,6 +211,8 @@ def resolve_physics_mode(physics_mode):
 EARTHLIKE_ATMOS = ("n2", "evolved")
 
 # Extra ExoPlaSim configure() keys a RUN_CONFIGS entry may set.
+# Not orography: ExoPlaSim 3.4.2 writes OROSCALE into landmod_namelist, which
+# PlaSim does not declare, so the run dies reading the namelist.
 CONFIGURE_OPTIONAL_KEYS = (
     "rotationperiod",
     "synchronous",
@@ -178,7 +225,6 @@ CONFIGURE_OPTIONAL_KEYS = (
     "vegetation",
     "wetsoil",
     "drycore",
-    "orography",
     "ozone",
     "modeltop",
     "vtype",
@@ -204,7 +250,8 @@ def resolve_run_config(raw, default_run_mode="normal"):
     """Fill physics, ozone, and Earth-day extras for one sweep.
 
     `raw` is an atmos name or a dict with at least `atmos_type`. Optional keys:
-    `run_mode`, `physics_mode`, `atmos_params`, `ozone`, plus
+    `run_mode`, `physics_mode`, `atmos_params`, `ozone`, `pressure_scaling`,
+    `co2_scaling`, `x_fe` (bulk iron fraction, default Earth-like), plus
     CONFIGURE_OPTIONAL_KEYS, or `extras` for any other configure() kwargs.
     """
     if isinstance(raw, str):
@@ -230,6 +277,9 @@ def resolve_run_config(raw, default_run_mode="normal"):
         "atmos_params": raw.get("atmos_params"),
         "run_mode": raw.get("run_mode", default_run_mode),
         "ozone": bool(ozone),
+        "pressure_scaling": resolve_pressure_scaling(raw.get("pressure_scaling", "mass")),
+        "co2_scaling": resolve_co2_scaling(raw.get("co2_scaling", "mixing_ratio")),
+        "x_fe": resolve_x_fe(raw.get("x_fe")),
         "extras": extras,
     }
 
@@ -262,33 +312,69 @@ def total_pressure_bar(params):
 
 
 # exo.Earthlike pins the top at 50 mbar for a ~1000 mbar surface (5%).
+# exo.Model, which we use, defaults to vtype=0: sigma levels whose top
+# interface is ~7.7% of the surface pressure at any pressure.
 EARTH_SURFACE_MBAR = 1000.0
 EARTH_MODELTOP_MBAR = 50.0
-# Near 1 bar, leave Model defaults (vtype=0, no pinned top) so n2/co2/mars
-# 1-bar runs do not change.
-COLUMN_NEAR_EARTH_BAR = (0.5, 2.0)
+# Between these, keep Model defaults (vtype=0, no pinned top). The low end is
+# 0.1 bar so mass-scaled Earth air (0.14 bar at 0.1 M_earth) keeps the same
+# grid as 1 bar.
+COLUMN_NEAR_EARTH_BAR = (0.1, 2.0)
 # ExoPlaSim guidance: P < 0.1 bar or P > 10 bar often needs ~5 min steps.
 TIMESTEP_P_THIN_BAR = 0.1
+# Outside this range: no pressure broadening, extra filtering, 8-byte
+# precision. Paradise et al. (2020) run PlaSim to 10 bar of N2 with
+# broadening on, so the upper end matches theirs.
+EXTREME_P_BAR = (0.05, 10.0)
+# Pressures that keep the gravity-scaled step unchanged.
+# Above the upper end the factor is (3 / P)^2: N2 air at 1 M_earth crashed
+# in mkstress at 45 min for 5 bar and at 10 min for 7 and 9 bar; 15 min
+# (5 bar) and 5 min (7, 9 bar) ran a full year. 3 bar runs at 45 min.
+TIMESTEP_P_NEAR_EARTH_BAR = (0.5, 3.0)
 TIMESTEP_P_THICK_BAR = 10.0
-# Values that divide a 1440-minute day. 3 min is the pipeline floor.
-TIMESTEP_NICE_MIN = (45.0, 30.0, 15.0, 10.0, 5.0, 3.0)
+# Values that divide a 1440-minute day.
+TIMESTEP_NICE_MIN = (45.0, 30.0, 15.0, 10.0, 5.0, 3.0, 1.5)
+# Snap up to a nice value up to 10% above the target, so 1 M_earth
+# (g = 9.78 from the Noack radius) keeps 45 min instead of dropping to 30.
+TIMESTEP_SNAP_TOL = 1.1
+
+# Thick columns (> TIMESTEP_P_THICK_BAR) follow the LMD Venus GCM
+# (Lebonnois et al. 2010, 2016): finer vertical grid, ~1.5 min step, and a
+# VIRA-like start (735 K surface, ~7.8 K/km to ~265 K at 60 km) instead of
+# PlaSim's 288 K / 6.5 K/km / 12 km reference profile. ALR is only used for
+# that profile.
+# DZTOP: PlaSim steps land surface temperature explicitly in the atmospheric
+# heat flux. At 92 bar the air is ~55x denser than Earth's, and against the
+# default 0.2 m top soil layer one step of sensible heat (up to ~1.8 MW/m2)
+# overshoots the air temperature, then oscillates to negative kelvin and
+# crashes in mkstress after ~3 days. A 2 m layer keeps the step stable; a
+# thick CO2 atmosphere has almost no diurnal surface cycle anyway.
+THICK_COLUMN_LAYERS = 20
+THICK_TIMESTEP_MIN = 1.5
+THICK_COLUMN_NAMELIST = {
+    "TGR@plasim_namelist": "735.0",
+    "DTROP@plasim_namelist": "60000.0",
+    "ALR@planet_namelist": "0.0078",
+    "DZTOP@landmod_namelist": "2.0",
+}
 
 
 def column_setup(p_surf_bar, p_h2o_bar=None):
     """Vertical grid and stability knobs for this surface pressure.
 
-    Empty if ~1 bar, so n2/co2/mars 1-bar runs keep Model defaults.
+    Empty between 0.1 and 2 bar, so those runs keep Model defaults.
 
-    Thin (Mars 6.36 mbar): PlaSim's usual ~50 mbar top is *below* the
-    surface. Pin the top to 5% of P (vtype=4), flatten Earth orography
-    (mountains can exceed a thin column), and turn off evaporation if
-    the mix has no water.
+    Thin (Mars 6.36 mbar): pin the top to 5% of P (vtype=4; the default
+    grid would put it at ~7.7%) and turn off evaporation if the mix has no
+    water. Earth orography stays (see
+    CONFIGURE_OPTIONAL_KEYS for why it cannot be flattened).
 
     Thick (Venus 92 bar): keep the lid near Earth's 50 mbar so the CO2
     photosphere (~1 bar) stays in the domain. A 5% top would sit at
     4.6 bar and cut that off. Use vtype=3 (pseudolog) so 10 layers can
     span 92 bar → 50 mbar without dumping all the resolution at the
-    ground. Dry mix → drycore.
+    ground. Dry mix → drycore. Above TIMESTEP_P_THICK_BAR, also start
+    from THICK_COLUMN_NAMELIST (returned as `otherargs`).
     """
     p_bar = float(p_surf_bar)
     if p_bar <= 0.0:
@@ -297,7 +383,7 @@ def column_setup(p_surf_bar, p_h2o_bar=None):
     if lo <= p_bar <= hi:
         return {}
     p_mbar = p_bar * 1000.0
-    extreme = p_bar < 0.05 or p_bar > 5.0
+    extreme = p_bar < EXTREME_P_BAR[0] or p_bar > EXTREME_P_BAR[1]
     thin = p_bar < lo
     if thin:
         modeltop = min(p_mbar * (EARTH_MODELTOP_MBAR / EARTH_SURFACE_MBAR), 0.5 * p_mbar)
@@ -310,36 +396,54 @@ def column_setup(p_surf_bar, p_h2o_bar=None):
         "modeltop": modeltop,
         "pressurebroaden": not extreme,
     }
-    if thin:
-        cfg["orography"] = 0.0
     if extreme:
         cfg["physicsfilter"] = "gp|exp|sp"
-    if p_h2o_bar is not None and float(p_h2o_bar) <= 0.0:
+    # Dry surface columns (Venus / Mars surface) drop the water cycle. A dry
+    # mix between 0.05 and 10 bar keeps it, so a pressure sweep of one mix
+    # does not switch hydrology on and off partway through.
+    if extreme and p_h2o_bar is not None and float(p_h2o_bar) <= 0.0:
         cfg["drycore"] = True
+    if p_bar > TIMESTEP_P_THICK_BAR:
+        cfg["otherargs"] = dict(THICK_COLUMN_NAMELIST)
     return cfg
+
+
+def model_layers(p_surf_bar, default=10):
+    """Vertical levels: THICK_COLUMN_LAYERS above TIMESTEP_P_THICK_BAR."""
+    if float(p_surf_bar) > TIMESTEP_P_THICK_BAR:
+        return max(THICK_COLUMN_LAYERS, int(default))
+    return int(default)
 
 
 def timestep_pressure_factor(p_surf_bar):
     """Scale Earth 45 min steps down away from ~1 bar.
 
-    Identity between 0.5 and 2 bar. At 6.36 mbar or 92 bar this is 5/45
-    (a 5 min first attempt before gravity and retries).
+    Identity between 0.5 and 3 bar. Below 0.5 bar it is sqrt(P / 0.5):
+    30 min at 0.25 bar, where Earth gravity crashed at 45 min. At 6.36 mbar
+    it is 5/45 (a 5 min first attempt before retries). From 3 to 10 bar it
+    is (3 / P)^2, floored at 5/45: 15 min at 5 bar, 5 min at 7 and 9 bar.
+    Above TIMESTEP_P_THICK_BAR it is THICK_TIMESTEP_MIN / 45.
     """
     p_bar = float(p_surf_bar)
     if p_bar <= 0.0:
         raise ValueError("surface pressure must be positive")
-    lo, hi = COLUMN_NEAR_EARTH_BAR
+    lo, hi = TIMESTEP_P_NEAR_EARTH_BAR
     if lo <= p_bar <= hi:
         return 1.0
-    raw = min(1.0, p_bar / TIMESTEP_P_THIN_BAR, TIMESTEP_P_THICK_BAR / p_bar)
+    if p_bar > TIMESTEP_P_THICK_BAR:
+        return THICK_TIMESTEP_MIN / 45.0
+    if p_bar > hi:
+        raw = (hi / p_bar) ** 2
+    else:
+        raw = min(1.0, math.sqrt(p_bar / lo), p_bar / TIMESTEP_P_THIN_BAR)
     if raw >= 1.0:
         return 1.0
     return max(5.0 / 45.0, raw)
 
 
-def snap_timestep_min(minutes, floor=3.0):
-    """Largest nice timestep that is still <= minutes and >= floor."""
-    target = max(float(floor), float(minutes))
+def snap_timestep_min(minutes, floor=3.0, tol=TIMESTEP_SNAP_TOL):
+    """Largest nice timestep that is <= minutes * tol and >= floor."""
+    target = max(float(floor), float(minutes) * float(tol))
     for dt in TIMESTEP_NICE_MIN:
         if dt <= target + 1e-12:
             return dt
@@ -349,7 +453,7 @@ def snap_timestep_min(minutes, floor=3.0):
 def model_precision(p_surf_bar, default=4):
     """4-byte is the usual default; 8-byte for very thick/thin columns."""
     p_bar = float(p_surf_bar)
-    if p_bar < 0.05 or p_bar > 5.0:
+    if p_bar < EXTREME_P_BAR[0] or p_bar > EXTREME_P_BAR[1]:
         return max(8, int(default))
     return int(default)
 
@@ -428,17 +532,71 @@ def apply_physics_mode(local_params, physics_mode):
     return {"mars": False}
 
 
-def regime_file_tag(run_mode, atmos_type, physics_mode):
-    """Filename tag so composition/physics combos do not overwrite each other.
+def scenario_tag(pressure_scaling="fixed", co2_scaling="mixing_ratio"):
+    """`_pmass_co2pp` etc.; empty for the default fixed / mixing_ratio scenario."""
+    scenario = (resolve_pressure_scaling(pressure_scaling), resolve_co2_scaling(co2_scaling))
+    if scenario == DEFAULT_SCENARIO:
+        return ""
+    return f"_{_PRESSURE_TOKENS[scenario[0]]}_{_CO2_TOKENS[scenario[1]]}"
 
-    Always `_<mode>_<atmos>` or `_<mode>_<atmos>_<physics>` when physics is
-    not earth. `_massonly2` is a legacy alias the parser still accepts.
+
+WORKDIR_PREFIX = "custom_earthlike_model"
+
+
+def grid_workdir_suffix(mass, mstar, au, atmos_type, physics_mode, resolution="T21",
+                        pressure_scaling="fixed", co2_scaling="mixing_ratio", tag="",
+                        x_fe=None):
+    """Per-grid-point suffix of the ExoPlaSim workdir (`WORKDIR_PREFIX + suffix`).
+
+    Unique per mass and scaling scenario because mass_only masses run
+    concurrently. `tag` keeps the Earth reference out of the sweep's 1 M_earth
+    folder. `mass` may be the token from a sweep JSON name, since the mass was
+    written as given (2 -> "2", 2.0 -> "20").
+    """
+    safe = f"{mstar}_{au}".replace(".", "p").replace("-", "m")
+    res_tag = "" if resolution == "T21" else f"{resolution}_"
+    return (f"{tag}{res_tag}{atmos_type}_{physics_mode}"
+            f"{scenario_tag(pressure_scaling, co2_scaling)}{iron_tag(x_fe)}_"
+            f"m{mass_file_token(mass)}_{safe}")
+
+
+# Noack & Lasbleis (2020) Earth-like bulk iron fraction (pure-iron core,
+# mantle iron number 0.1). Radius and mass-scaled pressure take x_fe.
+X_FE_EARTH = 0.35
+
+
+def resolve_x_fe(x_fe):
+    """Bulk iron weight fraction; None means Earth-like. Noack fit range 0.15-0.8."""
+    if x_fe is None:
+        return X_FE_EARTH
+    x_fe = float(x_fe)
+    if not 0.15 <= x_fe <= 0.8:
+        raise ValueError(f"x_fe {x_fe} outside Noack & Lasbleis range 0.15-0.8")
+    return x_fe
+
+
+def iron_tag(x_fe=None):
+    """`_xfe025` etc.; empty for the Earth-like default."""
+    x_fe = resolve_x_fe(x_fe)
+    if abs(x_fe - X_FE_EARTH) < 1e-9:
+        return ""
+    return "_xfe" + f"{x_fe:g}".replace(".", "")
+
+
+def regime_file_tag(run_mode, atmos_type, physics_mode,
+                    pressure_scaling="fixed", co2_scaling="mixing_ratio", x_fe=None):
+    """Filename tag so composition/physics/scaling combos do not overwrite each other.
+
+    `_<mode>_<atmos>`, plus `_<physics>` when physics is not earth, plus
+    scenario_tag() when the scaling is not fixed / mixing_ratio, plus
+    iron_tag() when x_fe is not Earth-like. `_massonly2` is a legacy alias the
+    parser still accepts.
     """
     atmos = resolve_atmos_type(atmos_type)
     physics = resolve_physics_mode(physics_mode)
     mode_tag = "_massonly" if run_mode == "mass_only" else "_normal"
     extra = f"_{atmos}" if physics == "earth" else f"_{atmos}_{physics}"
-    return mode_tag + extra
+    return mode_tag + extra + scenario_tag(pressure_scaling, co2_scaling) + iron_tag(x_fe)
 
 
 SWEEP_JSON_PREFIX = "16cpus_test_"
@@ -473,12 +631,26 @@ def _mass_from_unknown_token(token):
 
 
 def parse_regime_tag(tag):
-    """Split `_normal_n2` / `_massonly_co2_other` (and legacy `_massonly2`)."""
+    """Split `_normal_n2` / `_massonly_co2_other` / `_massonly_n2_pmass_co2pp` (and legacy `_massonly2`)."""
     if not tag:
         return None
     if tag in _LEGACY_TAGS:
         run_mode, atmos, physics = _LEGACY_TAGS[tag]
-        return {"run_mode": run_mode, "atmos": atmos, "physics": physics}
+        return {"run_mode": run_mode, "atmos": atmos, "physics": physics,
+                "pressure_scaling": DEFAULT_SCENARIO[0], "co2_scaling": DEFAULT_SCENARIO[1],
+                "x_fe": X_FE_EARTH}
+    x_fe = X_FE_EARTH
+    iron = re.search(r"_xfe(\d+)$", tag)
+    if iron:
+        digits = iron.group(1)
+        x_fe = float(digits[0] + "." + digits[1:]) if len(digits) > 1 else float(digits)
+        tag = tag[:iron.start()]
+    pressure_scaling, co2_scaling = DEFAULT_SCENARIO
+    scen = re.search(r"_(pfix|pmass)_(co2mix|co2pp|co2area)$", tag)
+    if scen:
+        pressure_scaling = {v: k for k, v in _PRESSURE_TOKENS.items()}[scen.group(1)]
+        co2_scaling = {v: k for k, v in _CO2_TOKENS.items()}[scen.group(2)]
+        tag = tag[:scen.start()]
     if tag.startswith("_massonly"):
         run_mode = "mass_only"
         rest = tag[len("_massonly"):]
@@ -507,7 +679,9 @@ def parse_regime_tag(tag):
         atmos = resolve_atmos_type(atmos_body)
     except ValueError:
         return None
-    return {"run_mode": run_mode, "atmos": atmos, "physics": physics}
+    return {"run_mode": run_mode, "atmos": atmos, "physics": physics,
+            "pressure_scaling": pressure_scaling, "co2_scaling": co2_scaling,
+            "x_fe": x_fe}
 
 
 def resolution_suffix(resolution):
@@ -536,9 +710,11 @@ def parse_sweep_json_name(name, extra_masses=()):
     token_map = _mass_token_map(extra_masses)
     mass = None
     rest = None
+    mass_token = None
     for token in sorted(token_map, key=len, reverse=True):
         if stem.startswith(token) and stem[len(token):].startswith("_"):
             mass = token_map[token]
+            mass_token = token
             rest = stem[len(token):]
             break
     if rest is None:
@@ -547,6 +723,7 @@ def parse_sweep_json_name(name, extra_masses=()):
             return None
         token, mode_part, leftover = matched.group(1), matched.group(2), matched.group(3)
         mass = token_map.get(token, _mass_from_unknown_token(token))
+        mass_token = token
         rest = mode_part + leftover
     resolution = "T21"
     res_match = _RES_AT_END.search(rest)
@@ -558,6 +735,7 @@ def parse_sweep_json_name(name, extra_masses=()):
         return None
     parsed.update({
         "mass": mass,
+        "mass_token": mass_token,
         "resolution": resolution,
         "file_tag": rest,
         "name": base,

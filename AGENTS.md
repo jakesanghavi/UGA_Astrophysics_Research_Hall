@@ -35,7 +35,10 @@ runs `.cursor/install.sh`. That script:
 1. Installs the system toolchain required to compile ExoPlaSim's Fortran climate
    model: `gcc`, `g++`, `gfortran`, and OpenMPI.
 2. Creates a `.venv/` virtual environment and installs `requirements.txt`.
-3. Pre-compiles ExoPlaSim's `pyfft` postprocessor.
+3. Pre-compiles ExoPlaSim's `pyfft` postprocessor. Elsewhere, if
+   `import exoplasim.pyfft` fails, every run "crashes" in postprocessing;
+   build it with `python -c "import exoplasim; exoplasim.compile_pyfft()"`
+   (on macOS with `SDKROOT` set).
 
 Python dependencies live in the virtual environment. Always activate it first:
 
@@ -77,25 +80,39 @@ runtime, is committed, so no copy step is needed.)
 ### Run modes and the Earth reference
 
 `run_model.py` has `RUN_MODE` and a `RUN_CONFIGS` list. Each list entry is one
-atmosphere sweep; they run in order (default: `venus_surface` then
-`mars_surface`).
+atmosphere sweep; they run in order (default: four `n2` mass_only sweeps,
+mass-scaled pressure with each CO2 scaling, then fixed 1 bar as a control;
+see `ATMOSPHERES.md` "Surface pressure").
 
 - `"normal"` — the full sweep over stellar masses (`MSTARS`) and each star's
   habitable-zone distances. Output: `16cpus_test_<mass>_normal_<atmos>.json`
   (plus `_<physics>` when physics is not earth).
 - `"mass_only"` — vary planet mass only; every planet sits at 1 AU around a
-  1 solar-mass star. Output: `16cpus_test_<mass>_massonly_<atmos>.json`.
+  1 solar-mass star, which is the present-day Sun (1 L☉, 5772 K, 1361 W/m²;
+  other stellar masses use the 4 Gyr table in `model_helpers.py`). Output: `16cpus_test_<mass>_massonly_<atmos>.json`.
+  Non-default scaling adds `_pmass_co2mix` / `_pmass_co2pp` / `_pmass_co2area`
+  (or `_pfix_...`).
 
 Regardless of `RUN_MODE`, every run first computes an **Earth reference**
 (1 Earth-mass planet at 1 AU around a 1 solar-mass star) and stores it in
-`earth_reference.json`, giving a known-normal point to compare against.
+`earth_reference.json`, giving a known-normal point to compare against. Its
+workdir has a `ref_` prefix so the sweep's 1 M⊕ run does not overwrite it.
+
+Each JSON entry is `[avg, tot, startemp, flux, area_avg, planet_total]`.
+`avg` / `tot` count every land grid cell equally, so `tot` is `avg` times the
+land-cell count and ignores planet size. `area_avg` weights cells by
+cos(latitude) (kg C m⁻² s⁻¹); `planet_total` is `area_avg` times land area,
+4πR² × land fraction (Pg C yr⁻¹). `backfill_area_gpp.py` adds the last two to
+older JSON from each run's final-year NetCDF, skipping any workdir whose
+output no longer matches the stored `avg`.
 
 ### Plotting
 
 `plot_veg_by_params.py` (run from `prod_job/`) discovers `16cpus_test_*.json`
-files, groups them by run mode / mix / physics, and writes
-`gpp_<mode>_<atmos>_<physics>[_scale].png`. Crashed (`null`) points plot as
-zero. Use `--atmos` / `--mode` / `--physics` to plot one regime, or `--list`
+files, groups them by run mode / mix / physics / scenario, and writes
+`gpp_<mode>_<atmos>_<physics>[_<scenario>][_scale]_<perarea|total>.png`
+(`--metric cells` gives the old unsuffixed land-cell sum). Crashed (`null`)
+points plot as zero; entries missing a metric get no bar. Use `--atmos` / `--mode` / `--physics` to plot one regime, or `--list`
 to show what is on disk. See `RUN_INSTRUCTIONS.md`.
 
 ## Testing
@@ -128,6 +145,12 @@ The pipeline is sped up in two functionally-equivalent ways:
   8-core M1). `WORKERS=1` restores fully sequential behavior. When `WORKERS > 1`,
   runs launch with `mpiexec --bind-to none` so concurrent `mpiexec` invocations
   don't pin to the same cores (otherwise parallel is *slower*, not faster).
+  `mass_only` has one grid point per mass, so `run_model.py` runs the masses
+  concurrently instead. If any mass needs a PlaSim compile
+  (`model_helpers.build_requirements` vs the build stamps), the heaviest such
+  mass runs alone first so workers never compile at once; otherwise every
+  mass starts in parallel. Workdirs include the scaling scenario and mass
+  token so concurrent runs never share one.
 - Fewer subprocess/postprocess passes: all `N_YEARS` run in a single subprocess,
   and intermediate years skip pyburn postprocessing (only the final year, which
   is the only one inspected, is postprocessed).
@@ -147,23 +170,34 @@ an intermittent, seed-dependent numerical instability in PlaSim's surface-flux
 scheme (`negative z/z0`), which crashes the run. `calculate_veg` retries a
 crashed run up to `MAX_RETRIES` (default 2) times with a fresh random seed. If
 every attempt still crashes, the grid point's vegetation entries are recorded as
-JSON `null` (`[null, null, startemp, flux]`), which is distinct from a genuine
+JSON `null` (`[null, null, startemp, flux, null, null]`), which is distinct from a genuine
 zero-vegetation result (`[0.0, 0.0, ...]`). On a rerun, successfully-computed
 points are skipped but `null` (crashed) points are re-attempted.
 
 As a more deterministic stability aid, `calculate_veg` also scales the model
-timestep down with surface gravity (`BASE_TIMESTEP_MIN * g/g_earth`) and with
-how far surface pressure is from 1 bar (identity between 0.5 and 2 bar; ~5 min
-at 92 bar, ~3 min at 6.36 mbar). Retries halve it again. The step is snapped
-to a 1440-minute-day divisor and floored at `MIN_TIMESTEP_MIN`. Low-g needs a
+timestep down by the stricter of surface gravity (`g/g_earth`) and surface
+pressure (identity between 0.5 and 3 bar; sqrt(P/0.5) below 0.5 bar, so 30 min
+at 0.25 bar and Earth gravity; 5 min at 6.36 mbar; (3/P)^2 from 3 to 10 bar,
+so 15 min at 5 bar and 5 min at 7 and 9 bar; 1.5 min above 10 bar).
+The smaller factor is used, not the product, so mass-scaled low-mass planets
+keep their g-scaled step. Retries halve it again. The step is
+snapped to the largest 1440-minute-day divisor within 10% above the target
+(so 1 M⊕, g = 9.78, keeps 45 min) and floored at `MIN_TIMESTEP_MIN` (3 min),
+or at the thick-column step if that is lower. Low-g needs a
 finer step because scale height and the surface-flux lowest-layer height both
 go as 1/g. Extreme P needs a finer step because PlaSim's 45 min default is
 tuned for ~1 bar. Near-Earth g and ~1 bar are unchanged (scale ≈ 1).
 
-`venus_surface` / `mars_surface` also change the vertical grid: Mars lid at
-5% of P (the default 50 mbar lid is below a 6.36 mbar surface); Venus lid
+Between 0.1 and 2 bar the column keeps ExoPlaSim's default grid (`vtype=0`,
+top interface at ~7.7% of P at any pressure). `venus_surface` /
+`mars_surface` change it: Mars lid pinned at 5% of P (`vtype=4`); Venus lid
 stays 50 mbar with `vtype=3` so the photosphere is still in the column.
-Thin columns flatten orography. Dry mixes set `drycore`.
+Above 10 bar the column also gets 20 layers and a VIRA-like starting profile
+(`TGR`/`DTROP`/`ALR`), following the LMD Venus GCM, and a 2 m top soil layer
+(`DZTOP`). Without `DZTOP` the explicit land surface temperature step
+overshoots under the dense air and `venus_surface` crashes after ~3 days. Dry mixes outside 0.05–10 bar set `drycore`. Orography is not flattened: ExoPlaSim 3.4.2's
+`orography=` writes `OROSCALE` into a namelist PlaSim does not read, which
+crashes the run.
 
 ## Cursor Cloud specific instructions
 

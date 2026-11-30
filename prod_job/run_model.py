@@ -1,4 +1,5 @@
-from model_helpers import model_fun
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from model_helpers import model_fun, build_requirements, needs_recompile, WORKERS
 from atmos_presets import resolve_run_configs, regime_file_tag
 from time import time, strftime, gmtime
 
@@ -8,11 +9,13 @@ from time import time, strftime, gmtime
 # "mass_only" : vary planet mass only; every planet is placed at 1 AU around a
 #               1 solar-mass star. Output files get a "_massonly_<atmos>" tag.
 # Per-config override: {"atmos_type": "n2", "run_mode": "mass_only"}
-RUN_MODE = "normal"
+RUN_MODE = "mass_only"
 
 # Sequence of atmosphere sweeps. Each entry is an atmos name or a dict:
 #   atmos_type (required)
 #   run_mode, physics_mode, atmos_params, ozone  (optional)
+#   pressure_scaling: "mass" (default, P ~ M^2/R^4) or "fixed" (1 bar control)
+#   co2_scaling: "mixing_ratio" (default), "partial_pressure", "surface_area"
 #   rotationperiod, synchronous, obliquity, extras, ...  (optional configure())
 # Omitted physics_mode / ozone: other + no ozone for CO2 mixes; earth + ozone
 # for n2 / evolved. Earth day (rotationperiod=1, synchronous=False) is always
@@ -22,8 +25,10 @@ RUN_MODE = "normal"
 #   RUN_CONFIGS = ["co2", "mars"]
 #   RUN_CONFIGS = [{"atmos_type": "n2", "run_mode": "mass_only"}]
 RUN_CONFIGS = [
-    {"atmos_type": "venus_surface"},
-    {"atmos_type": "mars_surface"},
+    {"atmos_type": "n2", "pressure_scaling": "mass", "co2_scaling": "mixing_ratio"},
+    {"atmos_type": "n2", "pressure_scaling": "mass", "co2_scaling": "partial_pressure"},
+    {"atmos_type": "n2", "pressure_scaling": "mass", "co2_scaling": "surface_area"},
+    {"atmos_type": "n2", "pressure_scaling": "fixed"},
 ]
 
 # Fixed star/orbit used for the Earth reference and for "mass_only" runs.
@@ -45,41 +50,84 @@ def run_earth_reference():
               atmos_type="n2",
               physics_mode="earth",
               configure_kwargs={"ozone": True, "rotationperiod": 1.0,
-                                "synchronous": False})
+                                "synchronous": False},
+              workdir_tag="ref_")
 
 
 def run_one_config(config):
     atmos_type = config["atmos_type"]
     physics_mode = config["physics_mode"]
     run_mode = config["run_mode"]
-    file_tag = regime_file_tag(run_mode, atmos_type, physics_mode)
+    pressure_scaling = config["pressure_scaling"]
+    co2_scaling = config["co2_scaling"]
+    x_fe = config["x_fe"]
+    file_tag = regime_file_tag(run_mode, atmos_type, physics_mode,
+                               pressure_scaling, co2_scaling, x_fe)
     print(f"ATMOS_TYPE={atmos_type}  PHYSICS_MODE={physics_mode}  "
           f"ATMOS_PARAMS={config['atmos_params']}  ozone={config['ozone']}  "
+          f"pressure_scaling={pressure_scaling}  co2_scaling={co2_scaling}  x_fe={x_fe}  "
           f"run_mode={run_mode}  file_tag={file_tag}")
 
-    for m in MASS_RATIOS:
-        print(f"Starting model for mass ratio: {m}")
+    common = dict(
+        resolution="T21",
+        file_tag=file_tag,
+        atmos_type=atmos_type,
+        physics_mode=physics_mode,
+        atmos_params=config["atmos_params"],
+        configure_kwargs=config["extras"],
+        pressure_scaling=pressure_scaling,
+        co2_scaling=co2_scaling,
+        x_fe=x_fe,
+    )
+    masses = list(MASS_RATIOS)
 
-        start_time = time()
+    # mass_only has one grid point per mass, so model_fun's own pool never
+    # gets more than one task. Run masses concurrently instead. If a mass
+    # needs a PlaSim compile, run one such mass alone first so workers never
+    # compile the same binary at once; the heaviest has the longest timestep,
+    # so it finishes soonest.
+    if run_mode == "mass_only" and WORKERS > 1 and len(masses) > 1:
+        unbuilt = [m for m in masses if needs_recompile(*mass_build(m, common))]
+        if unbuilt:
+            first = max(unbuilt)
+            report_mass(*run_mass(first, run_mode, common))
+            masses.remove(first)
+        with ProcessPoolExecutor(max_workers=WORKERS) as pool:
+            futures = {pool.submit(run_mass, m, run_mode, common): m for m in masses}
+            for fut in as_completed(futures):
+                try:
+                    report_mass(*fut.result())
+                except Exception as e:
+                    print(f"Error! mass ratio {futures[fut]}: {e}")
+        return
 
-        common = dict(
-            resolution="T21",
-            file_tag=file_tag,
-            atmos_type=atmos_type,
-            physics_mode=physics_mode,
-            atmos_params=config["atmos_params"],
-            configure_kwargs=config["extras"],
-        )
-        if run_mode == "mass_only":
-            model_fun(m, points=[(REFERENCE_MSTAR, REFERENCE_AU)], **common)
-        else:
-            model_fun(m, **common)
+    for m in masses:
+        report_mass(*run_mass(m, run_mode, common))
 
-        end_time = time()
-        elapsed_seconds = end_time - start_time
-        formatted_time = strftime("%H:%M:%S", gmtime(elapsed_seconds))
-        print(f"Finished mass ratio {m}. Execution time: {formatted_time}")
-        print("-" * 30)
+
+def mass_build(m, common):
+    return build_requirements(
+        m, resolution=common["resolution"], atmos_type=common["atmos_type"],
+        physics_mode=common["physics_mode"], atmos_params=common["atmos_params"],
+        pressure_scaling=common["pressure_scaling"], co2_scaling=common["co2_scaling"],
+        x_fe=common["x_fe"],
+    )
+
+
+def run_mass(m, run_mode, common):
+    print(f"Starting model for mass ratio: {m}")
+    start_time = time()
+    if run_mode == "mass_only":
+        model_fun(m, points=[(REFERENCE_MSTAR, REFERENCE_AU)], **common)
+    else:
+        model_fun(m, **common)
+    return m, time() - start_time
+
+
+def report_mass(m, elapsed_seconds):
+    formatted_time = strftime("%H:%M:%S", gmtime(elapsed_seconds))
+    print(f"Finished mass ratio {m}. Execution time: {formatted_time}")
+    print("-" * 30)
 
 
 def main():

@@ -1,62 +1,91 @@
-"""SIMBA light-limited GPP factor reconstruction.
+"""SIMBA GPP-term reconstruction and attribution.
 
 Matches patched `plasim_patches/simba.f90` vegstep:
 
-    zco2p = min(air CO2 ppmv, 1000)     # plant CO2; radiation still uses air CO2
-    zbeta = min(1, max(0, 1 + 0.3 * ln(zco2p / 360)))   # 0 if zco2p ~ 0; cap 1.0
+    zco2p = min(air ppmv * P / 1.011, 1000)   # plant CO2 (CO2VEG); radiation uses air CO2
+    zbeta = max(0, 1 + 0.3 * ln(zco2p / 360))  # 0 if zco2p ~ 0; at most 1.31 via the clamp
     zft   = clip((T_sfc_C) / 5, 0, 1)           # thaw 0–5 C
             * clip((45 - T_sfc_C) / 10, 0, 1)   # if T > 35 C; 0 at 45 C
     zveg  = 1 - exp(-0.5 * LAI)
     zgppl = 3.4e-10 * zbeta * zft * zveg * SW_down
+    zgppw = co2conv * P_earth * zveg * ET * (0.3 * zco2p) / VPD
     zgpp  = min(zgppl, zgppw)
 
 Fortran beta is max(0, 1 + BF ln(...)), not the docs' 1 + max(0, BF ln(...)).
 Annual-mean of a product is not the product of annual means.
+
+Water-limited attribution does not rebuild zgppw from time-averaged ET/VPD.
+It splits Δln(vegppw) into prescribed P and plant CO2 plus a climate residual.
 """
 
 import math
 
 import numpy as np
 
-from atmos_presets import co2_ppmv_from_params, total_pressure_bar
+from atmos_presets import (
+    PRESETS,
+    column_setup,
+    co2_ppmv_from_params,
+    thermo_from_params,
+    timestep_pressure_factor,
+    total_pressure_bar,
+)
+
+# Plot-time stubs for columns that crash before vegppw exists.
+SURFACE_STUB_ATMOS = ("venus_surface", "mars_surface")
+# Earth (n2) plus the two surface-P extremes, for the knobs comparison.
+COMPARISON_PRESET_ATMOS = ("n2",) + SURFACE_STUB_ATMOS
+COLUMN_RECORD_KEYS = (
+    "modeltop", "vtype", "drycore", "pressurebroaden", "physicsfilter",
+)
 
 # SIMBA / landmod constants (mks). Keep in sync with plasim_patches/simba.f90.
 RLUE = 3.4e-10          # kg C / J  (epsilon_luemax)
 CO2_REF = 360.0         # ppmv
-CO2_COMP = 0.0          # ppmv
-CO2_SENS = 0.3          # Harvey 1989 beta factor
+# C3 net photosynthesis vs CO2 (non-rectangular hyperbola fit to Allen &
+# Prasad 2004 Fig. 1); β is its ratio to the 360 ppm value.
+CO2_COMP = 46.5         # ppmv, C3 compensation point
+CO2_SAT = 900.0         # ppmv, β held constant above (end of the measured curve)
+C3_ALPHA = 0.1796
+C3_AMAX = 71.94
+C3_THETA = 0.6463
 T_CRIT_C = 5.0          # deg C, thaw ramp
 T_HOT_C = 35.0          # deg C, start of high-T decline
 T_KILL_C = 45.0         # deg C, GPP = 0
-CO2VEG_MAX = 1000.0     # ppmv plant-CO2 clamp
-BETA_MAX = 1.0          # Harvey β cap (Earth reference is 1 at 360 ppm)
+P_EARTH_BAR = 1.011     # PlaSim's Earth surface pressure (psurf_earth in simba.f90)
 TMELT = 273.15          # K
 K_VEG = 0.5             # Beer's-law extinction
-CO2_ZERO = 1.0e-8       # Fortran branch: no CO2 => zbeta = 0
 
 LIGHT_FACTORS = ("beta", "fT", "fPAR", "SWdn")
+# Prescribed 6.11 lever (from the run config) plus leftover in vegppw. Plant
+# CO2 already carries surface pressure, so P is not a separate factor.
+WATER_PRESET_FACTORS = ("co2veg_ppmv",)
+WATER_CLIMATE_TERM = "gppw_climate"
+WATER_BUDGET_TERMS = WATER_PRESET_FACTORS + (WATER_CLIMATE_TERM,)
+RATE_FIELDS = ("gppl", "gppw", "gpp")
 
 
-def plant_co2_ppmv(co2_ppmv, co2veg_max=CO2VEG_MAX):
-    """CO2 seen by SIMBA photosynthesis: min(air mixing ratio, clamp)."""
-    return min(max(float(co2_ppmv), 0.0), float(co2veg_max))
+def plant_co2_ppmv(co2_ppmv, p_surf_bar=P_EARTH_BAR):
+    """CO2 seen by SIMBA photosynthesis, as an Earth-equivalent mixing ratio.
+
+    Leaves respond to CO2 partial pressure, but SIMBA's constants (360 ppm
+    reference, C3 curve) are in ppm at ~1 bar. ppmv * P / P_earth is the
+    mixing ratio Earth would need for the same partial pressure.
+    """
+    return max(float(co2_ppmv), 0.0) * float(p_surf_bar) / P_EARTH_BAR
 
 
-def beta_co2(co2_ppmv, co2veg_max=CO2VEG_MAX, beta_max=BETA_MAX):
-    """Harvey β from plant CO2. Floor 0, cap beta_max (1.0)."""
-    co2 = plant_co2_ppmv(co2_ppmv, co2veg_max=co2veg_max)
-    if co2 < CO2_ZERO:
-        return 0.0
-    denom = CO2_REF - CO2_COMP
-    if denom <= 0.0:
-        return 0.0
-    argument = (co2 - CO2_COMP) / denom
-    if argument <= 0.0:
-        return 0.0
-    beta = max(0.0, 1.0 + CO2_SENS * math.log(argument))
-    if beta_max is not None:
-        beta = min(float(beta_max), beta)
-    return float(beta)
+def c3_rate(co2_ppmv):
+    """C3 net leaf photosynthesis in Allen & Prasad's units (c3_rate in simba.f90)."""
+    x = max(0.0, float(co2_ppmv) - CO2_COMP)
+    b = C3_ALPHA * x + C3_AMAX
+    disc = max(0.0, b * b - 4.0 * C3_THETA * C3_ALPHA * x * C3_AMAX)
+    return (b - math.sqrt(disc)) / (2.0 * C3_THETA)
+
+
+def beta_co2(plant_ppmv):
+    """β from Earth-equivalent plant CO2: 0 below CO2_COMP, 1 at 360, flat above CO2_SAT."""
+    return float(c3_rate(min(float(plant_ppmv), CO2_SAT)) / c3_rate(CO2_REF))
 
 
 def f_temperature(ts_k, t_hot=T_HOT_C, t_kill=T_KILL_C):
@@ -104,6 +133,49 @@ def land_mask_from_lsm(lsm):
     if lsm.ndim >= 3:
         return np.sum(lsm, axis=0) > 0
     return np.asarray(lsm) > 0
+
+
+EARTH_RADIUS_M = 6.371e6
+SECONDS_PER_YEAR = 3.15576e7
+GPP_METRIC_INDEX = {"cells": 1, "per_area": 4, "planet_total": 5}
+
+
+def area_mean(field, lat, mask=None):
+    """cos(latitude)-weighted mean of a (lat, lon) or (time, lat, lon) field."""
+    field = np.asarray(field, dtype=float)
+    if field.ndim == 3:
+        field = field.mean(axis=0)
+    weights = np.broadcast_to(
+        np.cos(np.radians(np.asarray(lat, dtype=float)))[:, None], field.shape,
+    )
+    if mask is not None:
+        mask = np.asarray(mask, dtype=bool)
+        field, weights = field[mask], weights[mask]
+    return float(np.sum(field * weights) / np.sum(weights))
+
+
+def land_gpp_summary(gpp, lsm, lat, radius_earth):
+    """[cell mean, cell sum, area mean, planet total] of land GPP.
+
+    The first two are the original sweep entries: every grid cell counts the
+    same, so the sum is the mean times the land-cell count and ignores planet
+    size. The area mean (kg C m-2 s-1) weights cells by cos(latitude). The
+    planet total (Pg C yr-1) is the area mean times land area, 4 pi R^2 times
+    the area-weighted land fraction. `radius_earth` is in Earth radii.
+    """
+    gpp = np.asarray(gpp, dtype=float)
+    if gpp.ndim == 3:
+        gpp = gpp.mean(axis=0)
+    land = land_mask_from_lsm(lsm)
+    weights = np.broadcast_to(
+        np.cos(np.radians(np.asarray(lat, dtype=float)))[:, None], gpp.shape,
+    )
+    cells = gpp[land]
+    area_mean = float(np.sum(cells * weights[land]) / np.sum(weights[land]))
+    land_frac = float(np.sum(weights[land]) / np.sum(weights))
+    radius_m = radius_earth * EARTH_RADIUS_M
+    total = area_mean * land_frac * 4.0 * np.pi * radius_m ** 2 * SECONDS_PER_YEAR / 1e12
+    return [float(np.mean(cells)), float(np.sum(cells)), area_mean, total]
 
 
 def _as_array(field):
@@ -185,6 +257,132 @@ def dominant_term(dln_terms):
     return ranked[0][1]
 
 
+def fill_preset_fields(record, params):
+    """Mix and column knobs that do not need a finished GCM year.
+
+    Used for live summaries, crash records, and plot-time surface stubs.
+    Prefer values already on `params` (what configure() actually got).
+    """
+    if not params:
+        return record
+    p_tot = total_pressure_bar(params)
+    co2_ppmv = co2_ppmv_from_params(params)
+    co2veg = plant_co2_ppmv(co2_ppmv, p_tot)
+    record["p_total_bar"] = _finite(p_tot)
+    record["pCO2_bar"] = _finite(params.get("pCO2"))
+    record["pH2_bar"] = _finite(params.get("pH2"))
+    record["pHe_bar"] = _finite(params.get("pHe"))
+    record["co2_ppmv"] = _finite(co2_ppmv)
+    record["co2veg_ppmv"] = _finite(co2veg)
+    record["beta"] = _finite(beta_co2(co2veg))
+    try:
+        thermo = thermo_from_params(params)
+        record["mmw"] = _finite(thermo["mmw"])
+        record["gascon"] = _finite(thermo["gascon"])
+        record["akap_mix"] = _finite(thermo["akap"])
+    except ValueError:
+        pass
+    p_h2o = float(params.get("pH2O", 0.0) or 0.0)
+    col = {}
+    if p_tot > 0.0:
+        col = column_setup(p_tot, p_h2o_bar=p_h2o)
+        record["timestep_p_factor"] = _finite(timestep_pressure_factor(p_tot))
+    for key in COLUMN_RECORD_KEYS:
+        if key in params:
+            value = params[key]
+        elif key in col:
+            value = col[key]
+        else:
+            continue
+        record[key] = _finite(value) if not isinstance(value, (bool, str)) else value
+    if "timestep" in params:
+        record["timestep_min"] = _finite(params.get("timestep"))
+    return record
+
+
+def gases_for_preset(atmos_type):
+    """Static mix for a preset. None for evolved (H/He is run-dependent)."""
+    if atmos_type not in PRESETS or atmos_type == "evolved":
+        return None
+    return dict(PRESETS[atmos_type]["gases"])
+
+
+def backfill_preset_fields(record):
+    """Fill mix/column knobs from the named preset when those fields are empty.
+
+    Does not overwrite values already on the record (live GPP / β stay).
+    Skips evolved: H/He is run-dependent.
+    """
+    gases = gases_for_preset(record.get("atmos"))
+    if gases is None:
+        return record
+    filled = {}
+    fill_preset_fields(filled, gases)
+    for key, value in filled.items():
+        if record.get(key) is None and value is not None:
+            record[key] = value
+    return record
+
+
+def preset_only_record(
+    *,
+    mass_ratio,
+    mstar,
+    au,
+    atmos_type,
+    physics_mode="earth",
+):
+    """Crash-shaped record with only prescribed knobs (no ExoPlaSim year)."""
+    record = base_record(
+        mass_ratio=mass_ratio,
+        mstar=mstar,
+        au=au,
+        atmos_type=atmos_type,
+        physics_mode=physics_mode,
+        crashed=True,
+    )
+    record["preset_only"] = True
+    gases = gases_for_preset(atmos_type)
+    if gases is not None:
+        fill_preset_fields(record, gases)
+    return record
+
+
+def attach_surface_preset_records(records, atmos=COMPARISON_PRESET_ATMOS):
+    """Add Earth (n2) and venus_surface / mars_surface stubs on the same grid.
+
+    GPP charts skip crashed points. Knob and water-budget charts use P / plant
+    CO2 / β / column fields, which do not need a year. n2 is skipped when a
+    live Earth point already exists at that (mass, M*, AU).
+    """
+    from atmos_presets import default_physics_mode
+
+    if not records:
+        return list(records)
+    existing = {
+        (rec.get("atmos"), rec.get("mass_ratio"), rec.get("mstar"), rec.get("au"))
+        for rec in records
+    }
+    coords = sorted({
+        (rec.get("mass_ratio"), rec.get("mstar"), rec.get("au"))
+        for rec in records
+        if rec.get("mass_ratio") is not None
+        and rec.get("mstar") is not None
+        and rec.get("au") is not None
+    })
+    extra = []
+    for atmos_type in atmos:
+        physics = default_physics_mode(atmos_type)
+        for mass, mstar, au in coords:
+            if (atmos_type, mass, mstar, au) in existing:
+                continue
+            extra.append(preset_only_record(
+                mass_ratio=mass, mstar=mstar, au=au,
+                atmos_type=atmos_type, physics_mode=physics,
+            ))
+    return list(records) + extra
+
+
 def base_record(
     *,
     mass_ratio,
@@ -199,15 +397,17 @@ def base_record(
     startemp=None,
     avg_gpp=None,
     tot_gpp=None,
+    params=None,
 ):
     """JSON-safe skeleton for one diagnostic grid point (including crashes)."""
-    return {
+    record = {
         "atmos": atmos_type,
         "physics": physics_mode,
         "mass_ratio": _finite(mass_ratio),
         "mstar": _finite(mstar),
         "au": _finite(au),
         "crashed": bool(crashed),
+        "preset_only": False,
         "gravity": _finite(gravity),
         "radius_rearth": _finite(radius),
         "toa_flux": _finite(toa_flux),
@@ -225,6 +425,13 @@ def base_record(
         "akap_mix": None,
         "epsilon": RLUE,
         "beta": None,
+        "modeltop": None,
+        "vtype": None,
+        "drycore": None,
+        "pressurebroaden": None,
+        "physicsfilter": None,
+        "timestep_p_factor": None,
+        "timestep_min": None,
         "gpp": None,
         "gppl": None,
         "gppw": None,
@@ -239,6 +446,9 @@ def base_record(
         "gppl_reconstructed": None,
         "gppl_recon_relerr": None,
     }
+    if params:
+        fill_preset_fields(record, params)
+    return record
 
 
 def summarize_from_fields(
@@ -281,30 +491,12 @@ def summarize_from_fields(
         startemp=startemp,
         avg_gpp=avg_gpp,
         tot_gpp=tot_gpp,
+        params=params,
     )
     if crashed:
         return record
 
-    from atmos_presets import thermo_from_params
-
-    p_tot = total_pressure_bar(params)
-    co2_ppmv = co2_ppmv_from_params(params)
-    co2veg = plant_co2_ppmv(co2_ppmv)
-    beta = beta_co2(co2veg)
-    record["p_total_bar"] = _finite(p_tot)
-    record["pCO2_bar"] = _finite(params.get("pCO2"))
-    record["pH2_bar"] = _finite(params.get("pH2"))
-    record["pHe_bar"] = _finite(params.get("pHe"))
-    record["co2_ppmv"] = _finite(co2_ppmv)
-    record["co2veg_ppmv"] = _finite(co2veg)
-    record["beta"] = _finite(beta)
-    try:
-        thermo = thermo_from_params(params)
-        record["mmw"] = _finite(thermo["mmw"])
-        record["gascon"] = _finite(thermo["gascon"])
-        record["akap_mix"] = _finite(thermo["akap"])
-    except ValueError:
-        pass
+    beta = record["beta"] if record["beta"] is not None else 0.0
 
     aligned = _align_fields({
         "gpp": gpp, "gppl": gppl, "gppw": gppw, "lai": lai, "ts": ts,
@@ -355,20 +547,56 @@ def summarize_from_fields(
     return record
 
 
+def water_budget_vs_reference(record, reference):
+    """Split Δln(GPP_water) into plant CO2 and leftover climate.
+
+    Plant CO2 (Earth-equivalent ppmv, so it already carries P) is exact from
+    the config, including crashed / preset-only records. The residual
+    Δln(vegppw) − Δln(co2veg) needs a finished vegppw (ET, VPD, cover,
+    averaging) and stays None without one.
+    """
+    empty = {name: None for name in WATER_BUDGET_TERMS + ("gppw",)}
+    if reference is None or reference.get("crashed"):
+        return {"dln": empty, "dominant_water_term": None}
+    dln_co2 = dln(record.get("co2veg_ppmv"), reference.get("co2veg_ppmv"))
+    dln_gppw = dln(record.get("gppw"), reference.get("gppw"))
+    residual = None
+    if dln_gppw is not None and dln_co2 is not None:
+        residual = dln_gppw - dln_co2
+    terms = {
+        "co2veg_ppmv": dln_co2,
+        WATER_CLIMATE_TERM: residual,
+        "gppw": dln_gppw,
+    }
+    return {
+        "dln": terms,
+        "dominant_water_term": dominant_term({
+            "co2veg_ppmv": dln_co2,
+            WATER_CLIMATE_TERM: residual,
+        }),
+    }
+
+
 def attribution_vs_reference(record, reference):
-    """Fractional (log) contributions of each light factor vs a reference run."""
+    """Fractional (log) contributions of light factors and the water budget."""
+    water = water_budget_vs_reference(record, reference)
     if record.get("crashed") or reference is None or reference.get("crashed"):
+        dln_all = {name: None for name in LIGHT_FACTORS + RATE_FIELDS}
+        dln_all.update(water["dln"])
         return {
-            "dln": {name: None for name in LIGHT_FACTORS + ("gppl", "gppw", "gpp")},
+            "dln": dln_all,
             "dominant_light_term": None,
+            "dominant_water_term": water["dominant_water_term"],
         }
     dln_factors = {
         name: dln(record.get(name), reference.get(name)) for name in LIGHT_FACTORS
     }
     dln_all = dict(dln_factors)
-    for name in ("gppl", "gppw", "gpp"):
+    for name in RATE_FIELDS:
         dln_all[name] = dln(record.get(name), reference.get(name))
+    dln_all.update(water["dln"])
     return {
         "dln": dln_all,
         "dominant_light_term": dominant_term(dln_factors),
+        "dominant_water_term": water["dominant_water_term"],
     }
