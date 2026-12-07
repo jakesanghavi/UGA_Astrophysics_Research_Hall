@@ -2,16 +2,16 @@
 
 Matches patched `plasim_patches/simba.f90` vegstep:
 
-    zco2p = min(air ppmv * P / 1.011, 1000)   # plant CO2 (CO2VEG); radiation uses air CO2
-    zbeta = max(0, 1 + 0.3 * ln(zco2p / 360))  # 0 if zco2p ~ 0; at most 1.31 via the clamp
-    zft   = clip((T_sfc_C) / 5, 0, 1)           # thaw 0–5 C
-            * clip((45 - T_sfc_C) / 10, 0, 1)   # if T > 35 C; 0 at 45 C
+    zco2p = air ppmv * P / 1.011                 # plant CO2 (CO2VEG); radiation uses air CO2
+    zco2b = Rubisco-equivalent of (zco2p, plant O2)  # CO2BETA
+    zbeta = A(min(zco2b, 900)) / A(360)          # C3 curve, Allen & Prasad (2004)
+    zft   = clip((T_sfc_C) / 5, 0, 1)            # thaw 0–5 C
+            * clip((45 - T_sfc_C) / 10, 0, 1)    # if T > 35 C; 0 at 45 C
     zveg  = 1 - exp(-0.5 * LAI)
     zgppl = 3.4e-10 * zbeta * zft * zveg * SW_down
     zgppw = co2conv * P_earth * zveg * ET * (0.3 * zco2p) / VPD
     zgpp  = min(zgppl, zgppw)
 
-Fortran beta is max(0, 1 + BF ln(...)), not the docs' 1 + max(0, BF ln(...)).
 Annual-mean of a product is not the product of annual means.
 
 Water-limited attribution does not rebuild zgppw from time-averaged ET/VPD.
@@ -26,6 +26,7 @@ from atmos_presets import (
     PRESETS,
     column_setup,
     co2_ppmv_from_params,
+    o2_ppmv_from_params,
     thermo_from_params,
     timestep_pressure_factor,
     total_pressure_bar,
@@ -49,6 +50,14 @@ CO2_SAT = 900.0         # ppmv, β held constant above (end of the measured curv
 C3_ALPHA = 0.1796
 C3_AMAX = 71.94
 C3_THETA = 0.6463
+# Rubisco kinetics at 25 C (Bernacchi et al. 2001), as Earth-equivalent ppmv.
+# The C3 curve was measured in Earth air, so β takes the Earth-air CO2 that
+# gives the same Rubisco-limited rate: O2 competes with CO2 (photorespiration),
+# and with O2 scaled with pressure much of the extra CO2 is cancelled.
+RUBISCO_KC = 404.9          # ppmv CO2
+RUBISCO_KO = 278.4e3        # ppmv O2
+RUBISCO_GAMMA_STAR = 42.75  # ppmv CO2, at O2_EARTH
+O2_EARTH = 209460.0         # ppmv, EARTHLIKE_GASES pO2
 T_CRIT_C = 5.0          # deg C, thaw ramp
 T_HOT_C = 35.0          # deg C, start of high-T decline
 T_KILL_C = 45.0         # deg C, GPP = 0
@@ -75,6 +84,32 @@ def plant_co2_ppmv(co2_ppmv, p_surf_bar=P_EARTH_BAR):
     return max(float(co2_ppmv), 0.0) * float(p_surf_bar) / P_EARTH_BAR
 
 
+def plant_o2_ppmv(o2_ppmv, p_surf_bar=P_EARTH_BAR):
+    """O2 seen by photosynthesis, as an Earth-equivalent mixing ratio."""
+    return plant_co2_ppmv(o2_ppmv, p_surf_bar)
+
+
+def _rubisco_rate(co2, o2):
+    """Rubisco-limited rate up to a constant: (C - Γ*) / (C + Kc (1 + O/Ko))."""
+    gamma = RUBISCO_GAMMA_STAR * o2 / O2_EARTH
+    return (co2 - gamma) / (co2 + RUBISCO_KC * (1.0 + o2 / RUBISCO_KO))
+
+
+def beta_co2_ppmv(plant_co2, plant_o2=O2_EARTH):
+    """Earth-air CO2 with the same Rubisco-limited rate as (plant_co2, plant_o2).
+
+    Identity at Earth O2. Feeds β (CO2BETA in simba.f90); the water-limited
+    term keeps plant_co2.
+    """
+    co2 = max(float(plant_co2), 0.0)
+    o2 = max(float(plant_o2), 0.0)
+    rate = _rubisco_rate(co2, o2)
+    if rate <= 0.0:
+        return 0.0
+    k_earth = RUBISCO_KC * (1.0 + O2_EARTH / RUBISCO_KO)
+    return (rate * k_earth + RUBISCO_GAMMA_STAR) / (1.0 - rate)
+
+
 def c3_rate(co2_ppmv):
     """C3 net leaf photosynthesis in Allen & Prasad's units (c3_rate in simba.f90)."""
     x = max(0.0, float(co2_ppmv) - CO2_COMP)
@@ -83,9 +118,11 @@ def c3_rate(co2_ppmv):
     return (b - math.sqrt(disc)) / (2.0 * C3_THETA)
 
 
-def beta_co2(plant_ppmv):
-    """β from Earth-equivalent plant CO2: 0 below CO2_COMP, 1 at 360, flat above CO2_SAT."""
-    return float(c3_rate(min(float(plant_ppmv), CO2_SAT)) / c3_rate(CO2_REF))
+def beta_co2(plant_ppmv, plant_o2=O2_EARTH):
+    """β from Earth-equivalent plant CO2 and O2: 0 below CO2_COMP, 1 at 360 ppm
+    in Earth air, flat above CO2_SAT."""
+    co2b = beta_co2_ppmv(plant_ppmv, plant_o2)
+    return float(c3_rate(min(co2b, CO2_SAT)) / c3_rate(CO2_REF))
 
 
 def f_temperature(ts_k, t_hot=T_HOT_C, t_kill=T_KILL_C):
@@ -268,13 +305,16 @@ def fill_preset_fields(record, params):
     p_tot = total_pressure_bar(params)
     co2_ppmv = co2_ppmv_from_params(params)
     co2veg = plant_co2_ppmv(co2_ppmv, p_tot)
+    o2veg = plant_o2_ppmv(o2_ppmv_from_params(params), p_tot)
     record["p_total_bar"] = _finite(p_tot)
     record["pCO2_bar"] = _finite(params.get("pCO2"))
     record["pH2_bar"] = _finite(params.get("pH2"))
     record["pHe_bar"] = _finite(params.get("pHe"))
     record["co2_ppmv"] = _finite(co2_ppmv)
     record["co2veg_ppmv"] = _finite(co2veg)
-    record["beta"] = _finite(beta_co2(co2veg))
+    record["o2veg_ppmv"] = _finite(o2veg)
+    record["co2beta_ppmv"] = _finite(beta_co2_ppmv(co2veg, o2veg))
+    record["beta"] = _finite(beta_co2(co2veg, o2veg))
     try:
         thermo = thermo_from_params(params)
         record["mmw"] = _finite(thermo["mmw"])
@@ -420,6 +460,8 @@ def base_record(
         "pHe_bar": None,
         "co2_ppmv": None,
         "co2veg_ppmv": None,
+        "o2veg_ppmv": None,
+        "co2beta_ppmv": None,
         "mmw": None,
         "gascon": None,
         "akap_mix": None,

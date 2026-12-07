@@ -10,6 +10,7 @@ from atmos_presets import (
     apply_physics_mode,
     column_setup,
     co2_ppmv_from_params,
+    o2_ppmv_from_params,
     default_ozone,
     grid_workdir_suffix,
     resolve_x_fe,
@@ -30,7 +31,8 @@ from atmos_presets import (
     total_pressure_bar,
 )
 from gpp_terms import (
-    T_HOT_C, T_KILL_C, plant_co2_ppmv, base_record, land_gpp_summary,
+    T_HOT_C, T_KILL_C, plant_co2_ppmv, plant_o2_ppmv, beta_co2_ppmv,
+    base_record, land_gpp_summary,
     area_mean,
 )
 import sys
@@ -728,8 +730,12 @@ def calculate_veg(
 
         planet.configure(**local_params)
         air_ppmv = co2_ppmv_from_params(local_params)
-        plant_ppmv = plant_co2_ppmv(air_ppmv, total_pressure_bar(local_params))
+        p_bar = total_pressure_bar(local_params)
+        plant_ppmv = plant_co2_ppmv(air_ppmv, p_bar)
+        plant_o2 = plant_o2_ppmv(o2_ppmv_from_params(local_params), p_bar)
         planet._edit_namelist("vegmod_namelist", "CO2VEG", str(plant_ppmv))
+        planet._edit_namelist("vegmod_namelist", "CO2BETA",
+                              str(beta_co2_ppmv(plant_ppmv, plant_o2)))
         planet._edit_namelist("vegmod_namelist", "T_HOT", str(T_HOT_C))
         planet._edit_namelist("vegmod_namelist", "T_KILL", str(T_KILL_C))
         # Distinct nonzero seed per attempt, from OS entropy so it is independent

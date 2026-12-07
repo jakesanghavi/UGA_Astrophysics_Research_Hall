@@ -12,15 +12,18 @@
 
 # Each surface pressure sets the planet: the pressure is inverted through the
 # mass-scaled relation to a planet mass, and that planet (its gravity, radius,
-# land area and air) is run. Writes pressure_sweep_<atmos>_pmass_<co2>[_xfe<X_FE>].json;
+# land area and air) is run. Writes
+# pressure_sweep_<atmos>_pmass_<co2>[_pco2_<x>mbar][_po2_<x>mbar][_xfe<X_FE>].json;
 # plot it with
 #   python plot_pressure_sweep.py pressure_sweep_n2_pmass_co2mix.json
 # Submit from prod_job/: sbatch run_mass_pressure_sweep.sh
 #
-# ATMOS: n2 (Earth air) or mars (95% CO2). PHYSICS empty uses the mix's
-# default (earth for n2, other for mars). X_FE empty is Earth-like iron
-# (0.35); 0.25 is Mars-like. CO2_SCALING: mixing_ratio, partial_pressure or
-# surface_area, as in RUN_CONFIGS.
+# ATMOS: n2 (Earth air), co2 (Venus mix) or mars (Mars mix); see
+# ATMOSPHERES.md. PHYSICS empty uses the mix's default (earth for n2, other
+# for co2 and mars). X_FE empty is Earth-like iron (0.35); 0.25 is Mars-like.
+# CO2_SCALING: mixing_ratio, partial_pressure or surface_area, as in
+# RUN_CONFIGS. partial_pressure holds pCO2 and pO2, so it only works for
+# N2-dominated air (n2); the run stops otherwise.
 
 set -e
 
@@ -36,6 +39,10 @@ ATMOS=n2
 PHYSICS=
 X_FE=
 CO2_SCALING=mixing_ratio
+# 1 M_earth partial pressures [mbar]; empty = preset. With
+# CO2_SCALING=partial_pressure both are held at every mass.
+PCO2_MBAR=
+PO2_MBAR=
 YEARS=30
 PRESSURES=0.5,1,3,5,7,9
 
@@ -49,6 +56,12 @@ if [ -n "$PHYSICS" ]; then
 fi
 if [ -n "$X_FE" ]; then
     EXTRA+=(--x-fe "$X_FE")
+fi
+if [ -n "$PCO2_MBAR" ]; then
+    EXTRA+=(--pco2-mbar "$PCO2_MBAR")
+fi
+if [ -n "$PO2_MBAR" ]; then
+    EXTRA+=(--po2-mbar "$PO2_MBAR")
 fi
 
 # Print the pressure -> mass -> radius table into the log before running.

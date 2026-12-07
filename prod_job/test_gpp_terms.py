@@ -24,6 +24,41 @@ import plot_veg_by_params as vegplot
 import run_gpp_diagnostics as runner
 
 
+class TestBetaOxygen(unittest.TestCase):
+    def test_identity_in_earth_air(self):
+        for co2 in (100.0, 360.0, 700.0, 2000.0):
+            self.assertAlmostEqual(gt.beta_co2_ppmv(co2), co2, places=9)
+        self.assertEqual(gt.beta_co2(700.0), gt.beta_co2(700.0, gt.O2_EARTH))
+
+    def test_zero_at_rubisco_compensation_point(self):
+        self.assertEqual(gt.beta_co2_ppmv(gt.RUBISCO_GAMMA_STAR), 0.0)
+        self.assertEqual(gt.beta_co2(0.0, 0.0), 0.0)
+
+    def test_more_o2_lowers_beta(self):
+        self.assertLess(gt.beta_co2(500.0, 2 * gt.O2_EARTH), gt.beta_co2(500.0))
+        self.assertGreater(gt.beta_co2(300.0, 0.5 * gt.O2_EARTH), gt.beta_co2(300.0))
+
+    def test_scaled_earth_air_at_9_bar(self):
+        # Same mixing ratios at 9x Earth's pressure: O2 cancels most of the
+        # extra CO2, so β is below the 900 ppm cap.
+        air = ap.co2_ppmv_from_params(ap.EARTHLIKE_GASES)
+        o2 = ap.o2_ppmv_from_params(ap.EARTHLIKE_GASES)
+        p = 9.0 * gt.P_EARTH_BAR
+        co2b = gt.beta_co2_ppmv(gt.plant_co2_ppmv(air, p), gt.plant_o2_ppmv(o2, p))
+        self.assertGreater(co2b, 600.0)
+        self.assertLess(co2b, 800.0)
+        self.assertLess(gt.beta_co2(gt.plant_co2_ppmv(air, p), gt.plant_o2_ppmv(o2, p)),
+                        gt.beta_co2(gt.CO2_SAT))
+
+    def test_record_carries_o2_fields(self):
+        rec = gt.preset_only_record(
+            mass_ratio=1.0, mstar=1.0, au=1.0, atmos_type="n2", physics_mode="earth")
+        # The preset is ~1.00 bar, PlaSim's Earth 1.011 bar: about 1% less O2.
+        self.assertAlmostEqual(rec["o2veg_ppmv"] / gt.O2_EARTH, 1.0, delta=0.02)
+        self.assertAlmostEqual(rec["co2beta_ppmv"] / rec["co2veg_ppmv"], 1.0, delta=0.01)
+        self.assertAlmostEqual(rec["beta"], gt.beta_co2(rec["co2veg_ppmv"], rec["o2veg_ppmv"]))
+
+
 class TestBeta(unittest.TestCase):
     def test_reference_is_one(self):
         self.assertAlmostEqual(gt.beta_co2(360.0), 1.0, places=12)
@@ -88,9 +123,10 @@ class TestSummarize(unittest.TestCase):
         fT = gt.f_temperature(ts)
         fPAR = gt.f_par(lai)
         sw = gt.sw_down(rss, ssru)
-        beta = gt.beta_co2(gt.plant_co2_ppmv(
-            ap.co2_ppmv_from_params(ap.EARTHLIKE_GASES),
-            ap.total_pressure_bar(ap.EARTHLIKE_GASES)))
+        p_bar = ap.total_pressure_bar(ap.EARTHLIKE_GASES)
+        beta = gt.beta_co2(
+            gt.plant_co2_ppmv(ap.co2_ppmv_from_params(ap.EARTHLIKE_GASES), p_bar),
+            gt.plant_o2_ppmv(ap.o2_ppmv_from_params(ap.EARTHLIKE_GASES), p_bar))
         gppl = gt.gpp_light(beta, fT, fPAR, sw)
         gppw = np.maximum(gppl * 2.0, 1.0e-20)  # light-limited wherever cover/T allow
         gpp = np.minimum(gppl, gppw)
@@ -499,10 +535,21 @@ class TestAtmosphereScaling(unittest.TestCase):
         self.assertAlmostEqual(ap.co2_ppmv_from_params(params),
                                ap.co2_ppmv_from_params(ap.EARTHLIKE_GASES), places=9)
 
-    def test_partial_pressure_keeps_co2(self):
+    def test_partial_pressure_keeps_co2_and_o2(self):
         params = self._scaled(0.5, 0.7, "partial_pressure")
         self.assertAlmostEqual(params["pCO2"], ap.EARTHLIKE_GASES["pCO2"], places=15)
+        self.assertAlmostEqual(params["pO2"], ap.EARTHLIKE_GASES["pO2"], places=15)
         self.assertAlmostEqual(params["pN2"], 0.5 * ap.EARTHLIKE_GASES["pN2"], places=15)
+
+    def test_partial_pressure_keeps_override_o2(self):
+        params = dict(ap.EARTHLIKE_GASES, pO2=0.02)
+        ap.scale_partial_pressures(params, 3.0, 1.5, "partial_pressure")
+        self.assertAlmostEqual(params["pO2"], 0.02, places=15)
+
+    def test_other_scalings_scale_o2(self):
+        for co2_scaling in ("mixing_ratio", "surface_area"):
+            params = self._scaled(0.5, 0.7, co2_scaling)
+            self.assertAlmostEqual(params["pO2"], 0.5 * ap.EARTHLIKE_GASES["pO2"], places=15)
 
     def test_surface_area_scales_co2_with_gravity(self):
         params = self._scaled(0.5, 0.7, "surface_area")
@@ -1213,6 +1260,24 @@ class TestMassPressureSweep(unittest.TestCase):
         suffix = mps.workdir_suffix("n2", "earth", point, "mixing_ratio", None)
         self.assertIn("_pmass_co2mix", suffix)
         self.assertTrue(suffix.endswith("_P3"))
+
+    @unittest.skipIf(mh is None, "model_helpers needs ExoPlaSim deps")
+    def test_gas_overrides_hold_under_partial_pressure(self):
+        import run_mass_pressure_sweep as mps
+        overrides = mps.gas_overrides(pco2_mbar=40.0, po2_mbar=20.0)
+        self.assertEqual(overrides, {"pCO2": 0.04, "pO2": 0.02})
+        self.assertIsNone(mps.gas_overrides())
+        self.assertEqual(mps.gas_tag(overrides), "_pco2_40mbar_po2_20mbar")
+        self.assertEqual(mps.gas_tag(mps.gas_overrides(pco2_mbar=0.36)), "_pco2_0p36mbar")
+        self.assertEqual(mps.gas_tag(None), "")
+        mass = mps.mass_for_pressure(5.0, "n2", "partial_pressure", None, overrides)
+        params, _ = mh.base_atmosphere(mass, "n2", overrides, "mass", "partial_pressure", None)
+        self.assertAlmostEqual(params["pCO2"], 0.04, places=12)
+        self.assertAlmostEqual(params["pO2"], 0.02, places=12)
+        self.assertAlmostEqual(ap.total_pressure_bar(params), 5.0, places=4)
+        point = {"mass": mass, "p_target_bar": 5.0}
+        self.assertIn("_pmass_co2pp_pco2_40mbar_po2_20mbar",
+                      mps.workdir_suffix("n2", "earth", point, "partial_pressure", None, overrides))
 
 
 if __name__ == "__main__":

@@ -152,7 +152,9 @@ PHYSICS_MODES = ("earth", "mars", "other")
 #          al. 2014), so P scales as M^2 / R^4, normalized to 1 M_earth.
 PRESSURE_SCALINGS = ("fixed", "mass")
 #   mixing_ratio:     CO2 scales with the other gases (constant ppmv).
-#   partial_pressure: CO2 keeps the preset's partial pressure.
+#   partial_pressure: CO2 and O2 keep the preset's partial pressures (CO2 set
+#                     by the carbonate-silicate cycle, O2 by life). A separate
+#                     O2 switch may follow if O2 and CO2 need to vary apart.
 #   surface_area:     CO2 mass scales with R^2, so pCO2 scales with g.
 CO2_SCALINGS = ("mixing_ratio", "partial_pressure", "surface_area")
 _PRESSURE_TOKENS = {"fixed": "pfix", "mass": "pmass"}
@@ -184,16 +186,20 @@ def resolve_co2_scaling(name):
 def scale_partial_pressures(params, pressure_factor, gravity_factor, co2_scaling="mixing_ratio"):
     """Scale every partial pressure by pressure_factor, then set pCO2 per co2_scaling.
 
+    partial_pressure also keeps the preset pO2.
     gravity_factor is g / g(1 M_earth); surface_area scaling uses it because
     p = M_CO2 g / (4 pi R^2) and M_CO2 is proportional to R^2.
     """
     co2_scaling = resolve_co2_scaling(co2_scaling)
     p_co2 = float(params.get("pCO2", 0.0) or 0.0)
+    p_o2 = float(params.get("pO2", 0.0) or 0.0)
     for key in GAS_KEYS:
         if key in params:
             params[key] = float(params[key] or 0.0) * pressure_factor
     if co2_scaling == "partial_pressure":
         params["pCO2"] = p_co2
+        if "pO2" in params:
+            params["pO2"] = p_o2
     elif co2_scaling == "surface_area":
         params["pCO2"] = p_co2 * gravity_factor
     return params
@@ -465,6 +471,15 @@ def co2_ppmv_from_params(params):
     if p_tot <= 0.0:
         return 0.0
     return (p_co2 / p_tot) * 1.0e6
+
+
+def o2_ppmv_from_params(params):
+    """O2 mixing ratio in ppmv."""
+    p_o2 = float(params.get("pO2", 0.0) or 0.0)
+    p_tot = total_pressure_bar(params)
+    if p_tot <= 0.0:
+        return 0.0
+    return (p_o2 / p_tot) * 1.0e6
 
 
 def mole_fractions(params):

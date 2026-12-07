@@ -6,7 +6,7 @@ module vegmod
 use landmod
 implicit none
 
-character(len=80) :: veg_version = 'SIMBA 18-Jun-2014 + co2veg'
+character(len=80) :: veg_version = 'SIMBA 18-Jun-2014 + co2veg,co2beta'
 
 integer :: jhor
 
@@ -77,6 +77,7 @@ real            :: rinidmr   = 2.0      ! initial value for dmr(:)
 real            :: rinisoil  = 0.0      ! initial value for dcsoil(:)
 real            :: riniveg   = 0.0      ! initial value for dcveg(:)
 real            :: co2veg    = -1.0     ! plant CO2 [ppmv]; <0 => radmod co2
+real            :: co2beta   = -1.0     ! CO2 for beta [ppmv]; <0 => co2veg
 real, parameter :: psurf_earth = 101100. ! [Pa] PlaSim's Earth surface pressure
 real            :: t_hot     = 35.0     ! start of high-T decline [deg C]
 real            :: t_kill    = 45.0     ! GPP = 0 above this [deg C]
@@ -140,7 +141,7 @@ use vegmod
 implicit none
 
 namelist/vegmod_nl/ncveg,forgrow,rinidagg,rinidsc,rinidmr,rinisoil &
-                  ,riniveg,co2veg,t_hot,t_kill
+                  ,riniveg,co2veg,co2beta,t_hot,t_kill
 
 if (mypid == NROOT) then 
    open(12,file=vegmod_namelist)
@@ -163,6 +164,7 @@ call mpbcr(rinidmr)
 call mpbcr(rinisoil)
 call mpbcr(riniveg)
 call mpbcr(co2veg)
+call mpbcr(co2beta)
 call mpbcr(t_hot)
 call mpbcr(t_kill)
 
@@ -335,6 +337,7 @@ subroutine vegstep
 use vegmod
 implicit none
 real :: zco2p
+real :: zco2b
 real :: c3_rate
 real :: ztc
 
@@ -349,7 +352,14 @@ if (co2veg >= 0.0) then
 else
    zco2p = co2
 endif
-zbeta = c3_rate(min(zco2p, co2_sat)) / c3_rate(co2_ref)
+! CO2 for beta (zco2b): Earth-air CO2 with the same Rubisco-limited rate,
+! set from Python so O2 (photorespiration) is accounted for.
+if (co2beta >= 0.0) then
+   zco2b = co2beta
+else
+   zco2b = zco2p
+endif
+zbeta = c3_rate(min(zco2b, co2_sat)) / c3_rate(co2_ref)
   
 ! Following plasim arrays are used but not modified
 ! -------------------------------------------------
