@@ -79,7 +79,7 @@ Per-config optional keys: `physics_mode`, `atmos_params`, `ozone`, `run_mode`,
 | Key | Values | Effect |
 |---|---|---|
 | `pressure_scaling` | `"mass"` (default) / `"fixed"` | `mass`: every partial pressure × M²/R⁴, normalized to the 1 M⊕ planet (P ≈ 1.01 bar × M^0.872) |
-| `co2_scaling` | `"mixing_ratio"` (default) / `"partial_pressure"` / `"surface_area"` | CO2 scales with the other gases / keeps the preset's pCO2 / scales with g (CO2 mass ∝ R²) |
+| `co2_scaling` | `"mixing_ratio"` (default) / `"partial_pressure"` / `"surface_area"` | CO2 scales with the other gases / keeps the preset's pCO2 and pO2 / scales with g (CO2 mass ∝ R²) |
 | `x_fe` | bulk iron fraction, default `0.35` (Earth-like) | radius, gravity and, with `mass` scaling, the mantle share of the air; non-default adds `_xfe025` etc. to names (`ATMOSPHERES.md`) |
 
 Gravity, radius, timestep, and (for `evolved`) leftover H/He still follow
@@ -303,10 +303,40 @@ python plot_pressure_sweep.py pressure_sweep_n2_pmass_co2mix.json
 Earth air: 3 bar is 3.5 M⊕ (1.42 R⊕), 9 bar is 12.3 M⊕ (2.03 R⊕). Masses
 outside 0.8–2 M⊕ extrapolate the Noack radius, and radii above 1.8 R⊕ are
 likely gas-rich rather than rocky; the table flags both. `--co2-scaling` and
-`--x-fe` match `RUN_CONFIGS`. Output defaults to
-`pressure_sweep_<atmos>_pmass_<co2>[_xfe..].json`. Sapelo2: `sbatch
-run_mass_pressure_sweep.sh` (same switches as `run_pressure_sweep.sh`, plus
-`CO2_SCALING`).
+`--x-fe` match `RUN_CONFIGS`.
+
+`--pco2-mbar` / `--po2-mbar` replace the preset's partial pressure at
+1 M⊕. With `--co2-scaling partial_pressure`, which also holds pO2, they stay
+at that value at every mass; with `mixing_ratio` they scale with the air.
+Cass's fixed-CO2 scenarios (360 µbar, then 0.04, 4 and 40 mbar):
+
+```bash
+python run_mass_pressure_sweep.py --co2-scaling partial_pressure --pco2-mbar 0.36 --years 100 --max-minutes 0
+python run_mass_pressure_sweep.py --co2-scaling partial_pressure --pco2-mbar 40 --years 100 --max-minutes 0
+```
+
+Output defaults to
+`pressure_sweep_<atmos>_pmass_<co2>[_pco2_<x>mbar][_po2_<x>mbar][_xfe..].json`.
+Sapelo2: `sbatch run_mass_pressure_sweep.sh` (same switches as
+`run_pressure_sweep.sh`, plus `CO2_SCALING`, `PCO2_MBAR`, `PO2_MBAR`).
+
+### Year-by-year history (spin-up check)
+
+Only the final year is postprocessed, but every year's raw `MOST.000NN` stays
+in the run folder until that point is rerun. `yearly_history.py` reads each
+raw year with pyburn and records land GPP (per m² and Pg C/yr), area-weighted
+LAI, global and land surface temperature and net TOA radiation:
+
+```bash
+python yearly_history.py 'custom_earthlike_model_diag_n2_earth_pmass_co2mix_m*_P*' \
+    --output history_n2_pmass_co2mix.json --workers 6
+```
+
+It writes the JSON, a four-panel `.png`, and prints each run's drift per
+decade over the last `--window` years (default 20). About 3 s per model year
+per core; `--every N` reads every Nth year; rerunning skips years already in
+the JSON. Sapelo2: `sbatch run_yearly_history.sh` (`RUNS`, `OUTPUT`, `EVERY`,
+`WINDOW`).
 
 ## Tests and smoke runs
 

@@ -149,9 +149,22 @@ workdir names.
 (≈ M^0.436). These are alternative CO2 inventory assumptions, not
 predictions of a carbon-silicate cycle.
 
+`partial_pressure` also keeps the preset pO2 (0.209 bar for `n2`, or an
+`atmos_params` override such as `{"pO2": 0.02}`): O2 is set by life, not by
+the mantle inventory. Only N2 and the trace gases scale, so the P column
+above does not apply to it, and a given pressure needs a heavier planet
+(`run_mass_pressure_sweep.py`): 0.31, 0.99, 4.19, 7.78 and 15.6 M⊕ at 0.5,
+1, 3, 5 and 9 bar, against 0.45, 0.99, 3.48, 6.26 and 12.3 M⊕ with
+`mixing_ratio`. `mixing_ratio` and `surface_area` scale O2 with the air.
+`co2pp` output written before 2026-12-07 scaled O2 with the air; rerun it
+rather than resuming. A separate `o2_scaling` switch (O2 fixed with CO2
+mixing-ratio scaling, or the reverse) is not implemented; add it if O2 and
+CO2 need to vary apart.
+
 Plants respond to CO2 partial pressure, so SIMBA gets an Earth-equivalent
-mixing ratio: air ppmv × P / 1.011 bar (PlaSim's Earth `psurf`). Both the
-light-limited β and the water-limited term use it. In
+mixing ratio: air ppmv × P / 1.011 bar (PlaSim's Earth `psurf`). The
+water-limited term uses it directly; β uses it with the O2 correction
+below. In
 partial-pressure terms `partial_pressure` is the same 400 µbar for plants at
 every mass, while `mixing_ratio` gives small planets less CO2 (54 µbar at
 0.1 M⊕) and large ones more.
@@ -243,8 +256,29 @@ Allen & Prasad (2004) Fig. 1 (`c3_rate` in `simba.f90`,
 clamp: the water-limited term stays linear in CO2 (water-use efficiency),
 and `GPP = min(GPP_light, GPP_water)` bounds it.
 
-Namelist (written after `configure`): `CO2VEG`, `T_HOT`, `T_KILL`. Fortran
-defaults: `CO2VEG = -1` (use air CO2), `T_HOT = 35`, `T_KILL = 45`.
+The C3 curve was measured in Earth air, but O2 competes with CO2 at Rubisco
+(photorespiration). β therefore takes `CO2BETA`, the Earth-air CO2 with the
+same Rubisco-limited rate, (C − Γ*) / (C + Kc(1 + O/Ko)), as the plant CO2
+and O2 (`gpp_terms.beta_co2_ppmv`). Kc = 404.9 ppm, Ko = 278.4 mmol/mol and
+Γ* = 42.75 ppm at 21% O2 are the 25 °C values of Bernacchi et al. (2001);
+Γ* scales with O2. O2 is converted to an Earth-equivalent mixing ratio like
+CO2. In Earth air `CO2BETA = CO2VEG`. With the mixing ratios held fixed,
+`co2mix` plants see:
+
+| P (bar) | CO2VEG (ppm) | CO2BETA (ppm) | β without O2 | β |
+|---|---|---|---|---|
+| 0.5 | 196 | 272 | 0.58 | 0.80 |
+| 1 | 392 | 396 | 1.06 | 1.06 |
+| 3 | 1175 | 597 | 1.50 | 1.31 |
+| 5 | 1959 | 668 | 1.50 | 1.37 |
+| 9 | 3525 | 726 | 1.50 | 1.41 |
+
+The water-limited term keeps `CO2VEG`: O2 does not change diffusion
+through stomata. Records carry `o2veg_ppmv` and `co2beta_ppmv`.
+
+Namelist (written after `configure`): `CO2VEG`, `CO2BETA`, `T_HOT`,
+`T_KILL`. Fortran defaults: `CO2VEG = -1` (use air CO2), `CO2BETA = -1`
+(use `CO2VEG`), `T_HOT = 35`, `T_KILL = 45`.
 
 ### Temperature
 

@@ -10,6 +10,11 @@ gravity, radius, land area and air all come from the same mass:
     python run_mass_pressure_sweep.py --pressures 0.5,1,3,5,7,9 --years 10 \
         --output pressure_sweep_n2_pmass_co2mix.json
 
+--pco2-mbar / --po2-mbar replace the preset's 1 M_earth partial pressure.
+With --co2-scaling partial_pressure both are then held at every mass:
+
+    python run_mass_pressure_sweep.py --co2-scaling partial_pressure --pco2-mbar 0.36
+
 Records match the fixed-mass sweep (`p_target_bar`, `mass_ratio`,
 `radius_rearth`, `gravity`), so `plot_pressure_sweep.py` plots them.
 """
@@ -44,40 +49,65 @@ NOACK_MASS_RANGE = (0.8, 2.0)
 ROCKY_RADIUS_MAX = 1.8
 
 
-def surface_pressure_bar(mass, atmos, co2_scaling, x_fe):
+def gas_overrides(pco2_mbar=None, po2_mbar=None):
+    """atmos_params overrides [bar] from the CLI values [mbar]; None if unset."""
+    overrides = {}
+    if pco2_mbar is not None:
+        overrides["pCO2"] = pco2_mbar * 1.0e-3
+    if po2_mbar is not None:
+        overrides["pO2"] = po2_mbar * 1.0e-3
+    return overrides or None
+
+
+def gas_tag(overrides=None):
+    """`_pco2_0p36mbar` etc.; empty without overrides."""
+    tag = ""
+    for key in ("pCO2", "pO2"):
+        if overrides and overrides.get(key) is not None:
+            mbar = f"{overrides[key] * 1.0e3:g}".replace(".", "p")
+            tag += f"_{key.lower()}_{mbar}mbar"
+    return tag
+
+
+def surface_pressure_bar(mass, atmos, co2_scaling, x_fe, overrides=None):
     import model_helpers as mh
 
-    params, _preset = mh.base_atmosphere(mass, atmos, None, "mass", co2_scaling, x_fe)
+    params, _preset = mh.base_atmosphere(mass, atmos, overrides, "mass", co2_scaling, x_fe)
     return total_pressure_bar(params)
 
 
-def mass_for_pressure(p_bar, atmos="n2", co2_scaling="mixing_ratio", x_fe=None):
+def mass_for_pressure(p_bar, atmos="n2", co2_scaling="mixing_ratio", x_fe=None,
+                      overrides=None):
     """Planet mass [M_earth] whose mass-scaled air has surface pressure p_bar."""
     from scipy.optimize import brentq
 
     lo, hi = MASS_BRACKET
 
     def residual(mass):
-        return surface_pressure_bar(mass, atmos, co2_scaling, x_fe) - float(p_bar)
+        return surface_pressure_bar(mass, atmos, co2_scaling, x_fe, overrides) - float(p_bar)
 
     if residual(lo) > 0.0 or residual(hi) < 0.0:
-        raise ValueError(f"{p_bar} bar is outside masses {lo}-{hi} M_earth")
+        msg = f"{p_bar} bar is outside masses {lo}-{hi} M_earth"
+        if co2_scaling == "partial_pressure":
+            msg += (" (partial_pressure holds pCO2 and pO2, so only the rest of the"
+                    " air scales; use mixing_ratio for CO2-dominated mixes)")
+        raise ValueError(msg)
     return brentq(residual, lo, hi, xtol=1e-6)
 
 
-def plan_points(pressures, atmos, co2_scaling, x_fe):
+def plan_points(pressures, atmos, co2_scaling, x_fe, overrides=None):
     import model_helpers as mh
 
     points = []
     for p_bar in pressures:
-        mass = round(mass_for_pressure(p_bar, atmos, co2_scaling, x_fe), 4)
+        mass = round(mass_for_pressure(p_bar, atmos, co2_scaling, x_fe, overrides), 4)
         bulk = mh.planet_bulk(mass, x_fe)
         points.append({
             "p_target_bar": float(p_bar),
             "mass": mass,
             "radius_rearth": bulk["radius"],
             "gravity": bulk["gravity"],
-            "p_actual_bar": surface_pressure_bar(mass, atmos, co2_scaling, x_fe),
+            "p_actual_bar": surface_pressure_bar(mass, atmos, co2_scaling, x_fe, overrides),
         })
     return points
 
@@ -92,11 +122,11 @@ def point_warnings(point):
     return notes
 
 
-def workdir_suffix(atmos, physics, point, co2_scaling, x_fe):
+def workdir_suffix(atmos, physics, point, co2_scaling, x_fe, overrides=None):
     def safe(value):
         return f"{value:g}".replace(".", "p")
-    return (f"_diag_{atmos}_{physics}{scenario_tag('mass', co2_scaling)}{iron_tag(x_fe)}"
-            f"_m{safe(point['mass'])}_P{safe(point['p_target_bar'])}")
+    return (f"_diag_{atmos}_{physics}{scenario_tag('mass', co2_scaling)}{gas_tag(overrides)}"
+            f"{iron_tag(x_fe)}_m{safe(point['mass'])}_P{safe(point['p_target_bar'])}")
 
 
 def load_records(path):
@@ -112,6 +142,7 @@ def save_records(path, args, records):
         "years": args.years,
         "atmos": args.atmos,
         "co2_scaling": args.co2_scaling,
+        "gas_overrides": getattr(args, "overrides", None),
         "x_fe": args.x_fe,
         "records": sorted(records, key=lambda rec: rec["p_target_bar"]),
     }
@@ -129,6 +160,10 @@ def parse_args(argv=None):
                         help="comma list of surface pressures [bar]")
     parser.add_argument("--co2-scaling", default="mixing_ratio", type=resolve_co2_scaling,
                         help=f"one of {', '.join(CO2_SCALINGS)}")
+    parser.add_argument("--pco2-mbar", type=float, default=None,
+                        help="CO2 partial pressure at 1 M_earth [mbar] (default: preset)")
+    parser.add_argument("--po2-mbar", type=float, default=None,
+                        help="O2 partial pressure at 1 M_earth [mbar] (default: preset)")
     parser.add_argument("--x-fe", type=float, default=None,
                         help="bulk iron fraction (default Earth-like 0.35)")
     parser.add_argument("--years", type=int, default=DEFAULT_YEARS)
@@ -140,16 +175,22 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true",
                         help="print the pressure -> mass -> radius table only")
     args = parser.parse_args(argv)
+    args.overrides = gas_overrides(args.pco2_mbar, args.po2_mbar)
     if args.output is None:
         args.output = (f"pressure_sweep_{args.atmos}{scenario_tag('mass', args.co2_scaling)}"
-                       f"{iron_tag(args.x_fe)}.json")
+                       f"{gas_tag(args.overrides)}{iron_tag(args.x_fe)}.json")
     return args
 
 
 def main(argv=None):
     args = parse_args(argv)
     physics = args.physics or default_physics_mode(args.atmos)
-    points = plan_points(args.pressures, args.atmos, args.co2_scaling, args.x_fe)
+    try:
+        points = plan_points(args.pressures, args.atmos, args.co2_scaling, args.x_fe,
+                             args.overrides)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     print(f"{'P [bar]':>8} {'M [M_E]':>8} {'R [R_E]':>8} {'g [m/s2]':>9}")
     for point in points:
@@ -177,13 +218,15 @@ def main(argv=None):
 
     def submit_args(point):
         return (point["mass"], MSTAR, AU, mh.RESOLUTION,
-                workdir_suffix(args.atmos, physics, point, args.co2_scaling, args.x_fe),
-                args.atmos, physics, None, None, "mass", args.co2_scaling, args.x_fe)
+                workdir_suffix(args.atmos, physics, point, args.co2_scaling, args.x_fe,
+                               args.overrides),
+                args.atmos, physics, args.overrides, None, "mass", args.co2_scaling, args.x_fe)
 
     def store(record, point):
         record["p_target_bar"] = point["p_target_bar"]
         record["x_fe"] = args.x_fe
         record["co2_scaling"] = args.co2_scaling
+        record["gas_overrides"] = args.overrides
         done[point["p_target_bar"]] = record
         save_records(args.output, args, list(done.values()))
         status = ("TIMED OUT" if record.get("timed_out") else "CRASH") if record.get("crashed") \
@@ -193,7 +236,7 @@ def main(argv=None):
     print(f"Running {len(pending)} point(s), N_YEARS={args.years}, WORKERS={mh.WORKERS}")
     def needs_build(point):
         return mh.needs_recompile(*mh.build_requirements(
-            point["mass"], mh.RESOLUTION, args.atmos, physics, None,
+            point["mass"], mh.RESOLUTION, args.atmos, physics, args.overrides,
             "mass", args.co2_scaling, args.x_fe))
 
     # A point that needs a PlaSim compile runs alone so workers never compile
