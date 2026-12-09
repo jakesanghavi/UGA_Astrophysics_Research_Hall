@@ -555,6 +555,26 @@ def scenario_tag(pressure_scaling="fixed", co2_scaling="mixing_ratio"):
     return f"_{_PRESSURE_TOKENS[scenario[0]]}_{_CO2_TOKENS[scenario[1]]}"
 
 
+def gas_overrides(pco2_mbar=None, po2_mbar=None):
+    """atmos_params overrides [bar] from the CLI values [mbar]; None if unset."""
+    overrides = {}
+    if pco2_mbar is not None:
+        overrides["pCO2"] = pco2_mbar * 1.0e-3
+    if po2_mbar is not None:
+        overrides["pO2"] = po2_mbar * 1.0e-3
+    return overrides or None
+
+
+def gas_tag(overrides=None):
+    """`_pco2_0p36mbar` etc.; empty without overrides."""
+    tag = ""
+    for key in ("pCO2", "pO2"):
+        if overrides and overrides.get(key) is not None:
+            mbar = f"{overrides[key] * 1.0e3:g}".replace(".", "p")
+            tag += f"_{key.lower()}_{mbar}mbar"
+    return tag
+
+
 WORKDIR_PREFIX = "custom_earthlike_model"
 
 

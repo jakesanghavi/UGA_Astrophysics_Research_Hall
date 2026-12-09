@@ -320,6 +320,33 @@ Output defaults to
 Sapelo2: `sbatch run_mass_pressure_sweep.sh` (same switches as
 `run_pressure_sweep.sh`, plus `CO2_SCALING`, `PCO2_MBAR`, `PO2_MBAR`).
 
+### Scenario scripts
+
+One SLURM script per atmosphere scenario from the 4 Dec meeting. Each sets
+its values and runs `run_mass_pressure_sweep.sh` or `run_pressure_sweep.sh`,
+whose settings can also come from the environment. 100 years each. Submit
+from `prod_job/`:
+
+| Script | Setup | Output |
+|---|---|---|
+| `run_scenario2.sh` | pCO2 360 µbar and pO2 held, N2 scales with mass | `pressure_sweep_n2_pmass_co2pp_pco2_0p36mbar.json` |
+| `run_scenario3b.sh` | as scenario 2, pCO2 4 mbar | `pressure_sweep_n2_pmass_co2pp_pco2_4mbar.json` |
+| `run_scenario3c.sh` | as scenario 2, pCO2 40 mbar | `pressure_sweep_n2_pmass_co2pp_pco2_40mbar.json` |
+| `run_paradise_comparison.sh` | 1 M⊕, pCO2 360 µbar and pO2 held, only N2 varies (Paradise et al. 2021) | `pressure_sweep_n2_pco2_0p36mbar_po2_209p46mbar.json` |
+
+Scenario 3a (0.04 mbar) has no script: 40 ppm is below the C3 compensation
+point, so β = 0 and GPP is zero on every planet. Scenario 1 is
+`run_mass_pressure_sweep.sh` with its defaults. `run_paradise_comparison.sh`
+and `run_scenario2.sh` differ only in whether mass follows pressure.
+
+```bash
+sbatch run_scenario2.sh
+python plot_pressure_sweep.py pressure_sweep_n2_pmass_co2pp_pco2_0p36mbar.json
+```
+
+`run_gpp_diagnostics.py --axis pressure --pco2-mbar X --po2-mbar Y` holds those
+partial pressures at every pressure and scales only the other gases.
+
 ### Year-by-year history (spin-up check)
 
 Only the final year is postprocessed, but every year's raw `MOST.000NN` stays
