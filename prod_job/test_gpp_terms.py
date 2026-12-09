@@ -1237,6 +1237,31 @@ class TestStarlight(unittest.TestCase):
         self.assertAlmostEqual(flux, 1361.0, delta=2.0)
 
 
+class TestHeldGasPressureSweep(unittest.TestCase):
+    def test_held_gases_keep_partial_pressure(self):
+        held = ap.gas_overrides(pco2_mbar=0.36, po2_mbar=209.46)
+        for p in (0.5, 1.0, 9.0):
+            gases = runner.pressure_overrides("n2", p, held)
+            self.assertAlmostEqual(ap.total_pressure_bar(gases), p, places=12)
+            self.assertAlmostEqual(gases["pCO2"], 0.36e-3, places=15)
+            self.assertAlmostEqual(gases["pO2"], 0.20946, places=12)
+
+    def test_no_held_gases_keeps_mixing_ratios(self):
+        gases = runner.pressure_overrides("n2", 3.0)
+        self.assertAlmostEqual(ap.co2_ppmv_from_params(gases),
+                               ap.co2_ppmv_from_params(ap.EARTHLIKE_GASES), places=9)
+
+    def test_held_gases_cannot_exceed_target(self):
+        with self.assertRaises(ValueError):
+            runner.pressure_overrides("n2", 0.1, ap.gas_overrides(po2_mbar=209.46))
+
+    def test_held_gases_in_workdir_name(self):
+        held = ap.gas_overrides(pco2_mbar=0.36)
+        self.assertIn("_pco2_0p36mbar",
+                      runner.workdir_suffix("n2", 1.0, 1.0, 1.0, "earth", 3.0, None, held))
+        self.assertNotIn("pco2", runner.workdir_suffix("n2", 1.0, 1.0, 1.0, "earth", 3.0))
+
+
 class TestMassPressureSweep(unittest.TestCase):
     @unittest.skipIf(mh is None, "model_helpers needs ExoPlaSim deps")
     def test_pressure_inverts_to_mass(self):

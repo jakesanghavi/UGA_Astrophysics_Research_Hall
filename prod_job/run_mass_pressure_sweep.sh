@@ -35,16 +35,18 @@ module load HDF5/1.12.2-gompi-2022a
 
 source ~/env/exoplasim_16cpu/bin/activate
 
-ATMOS=n2
-PHYSICS=
-X_FE=
-CO2_SCALING=mixing_ratio
+# Settings. Each can also come from the environment, so the run_scenario*.sh
+# wrappers can set them without editing this file.
+ATMOS=${ATMOS:-n2}
+PHYSICS=${PHYSICS:-}
+X_FE=${X_FE:-}
+CO2_SCALING=${CO2_SCALING:-mixing_ratio}
 # 1 M_earth partial pressures [mbar]; empty = preset. With
 # CO2_SCALING=partial_pressure both are held at every mass.
-PCO2_MBAR=
-PO2_MBAR=
-YEARS=30
-PRESSURES=0.5,1,3,5,7,9
+PCO2_MBAR=${PCO2_MBAR:-}
+PO2_MBAR=${PO2_MBAR:-}
+YEARS=${YEARS:-30}
+PRESSURES=${PRESSURES:-0.5,1,3,5,7,9}
 
 export EXOPLASIM_NCPUS=4
 CORES=${SLURM_NTASKS:-24}

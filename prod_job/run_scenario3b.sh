@@ -1,0 +1,23 @@
+#!/bin/bash
+#SBATCH --job-name=scenario3b
+#SBATCH --partition=batch
+#SBATCH --nodes=1
+#SBATCH --ntasks=24                   # 6 pressures x 4 MPI ranks, all at once
+#SBATCH --ntasks-per-node=24
+#SBATCH --mem=60G
+#SBATCH --time=72:00:00
+#SBATCH --output=%x_%j.out
+#SBATCH --mail-user=js42202@uga.edu
+#SBATCH --mail-type=END,FAIL
+
+# Scenario 3b (Cass, 4 Dec): scenario 2 with pCO2 held at 4 mbar instead of
+# 0.36. pO2 held at Earth's, N2 scales with planet mass. Writes
+# pressure_sweep_n2_pmass_co2pp_pco2_4mbar.json.
+# Submit from prod_job/: sbatch run_scenario3b.sh
+
+export ATMOS=n2
+export CO2_SCALING=partial_pressure
+export PCO2_MBAR=4
+export YEARS=100
+
+exec bash run_mass_pressure_sweep.sh

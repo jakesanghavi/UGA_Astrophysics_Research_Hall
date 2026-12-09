@@ -10,6 +10,10 @@ included) stays fixed:
 
     python run_gpp_diagnostics.py --axis pressure --atmos n2 --masses 1 \
         --pressures 0.25,0.5,1,2,3,5 --years 3 --output pressure_sweep.json
+
+--pco2-mbar / --po2-mbar hold those partial pressures at every pressure and
+scale only the other gases (as Paradise et al. 2021 held pCO2 at 360 ubar
+and varied pN2).
 """
 
 from __future__ import annotations
@@ -25,6 +29,8 @@ from atmos_presets import (
     default_physics_mode,
     GAS_KEYS,
     PRESETS,
+    gas_overrides,
+    gas_tag,
     iron_tag,
     resolve_x_fe,
     resolve_atmos_type,
@@ -88,11 +94,25 @@ def parse_physics_spec(text):
     return mapping
 
 
-def pressure_overrides(atmos, p_target_bar):
-    """Preset partial pressures scaled to sum to p_target_bar; mixing ratios unchanged."""
-    gases = PRESETS[resolve_atmos_type(atmos)]["gases"]
-    factor = float(p_target_bar) / total_pressure_bar(gases)
-    return {key: float(gases[key] or 0.0) * factor for key in GAS_KEYS if key in gases}
+def pressure_overrides(atmos, p_target_bar, held=None):
+    """Preset partial pressures summing to p_target_bar.
+
+    Without `held` every gas scales by one factor, so mixing ratios are
+    unchanged. Gases in `held` ({"pCO2": bar, ...}) keep that partial
+    pressure and the others scale to make up the rest.
+    """
+    gases = {key: float(value or 0.0)
+             for key, value in PRESETS[resolve_atmos_type(atmos)]["gases"].items()
+             if key in GAS_KEYS}
+    held = {key: float(value) for key, value in (held or {}).items() if value is not None}
+    free = total_pressure_bar({k: v for k, v in gases.items() if k not in held})
+    remaining = float(p_target_bar) - sum(held.values())
+    if free <= 0.0 or remaining <= 0.0:
+        raise ValueError(f"held gases {held} leave nothing to scale at {p_target_bar} bar")
+    factor = remaining / free
+    out = {key: (held[key] if key in held else value * factor) for key, value in gases.items()}
+    out.update(held)
+    return out
 
 
 def physics_for(atmos, spec):
@@ -186,6 +206,8 @@ def save_bundle(path, args, records):
         "years": args.years,
         "atmos": args.atmos,
         "physics": args.physics,
+        "held_gases": gas_overrides(getattr(args, "pco2_mbar", None),
+                                    getattr(args, "po2_mbar", None)),
         "records": records,
     }
     with open(path, "w") as handle:
@@ -193,11 +215,11 @@ def save_bundle(path, args, records):
         handle.write("\n")
 
 
-def workdir_suffix(atmos, mass, mstar, au, physics, pressure=None, x_fe=None):
+def workdir_suffix(atmos, mass, mstar, au, physics, pressure=None, x_fe=None, held=None):
     def safe(value):
         return str(value).replace(".", "p").replace("-", "m")
     suffix = f"_diag_{atmos}_{physics}_{safe(mass)}_{safe(mstar)}_{safe(au)}"
-    suffix += iron_tag(x_fe)
+    suffix += gas_tag(held) + iron_tag(x_fe)
     if pressure is not None:
         suffix += f"_P{safe(float(pressure))}"
     return suffix
@@ -253,6 +275,18 @@ def parse_args(argv=None):
         type=float,
         default=None,
         help="bulk iron weight fraction, 0.15-0.8 (default: Earth-like 0.35)",
+    )
+    parser.add_argument(
+        "--pco2-mbar",
+        type=float,
+        default=None,
+        help="--axis pressure: hold pCO2 at this value [mbar] at every pressure",
+    )
+    parser.add_argument(
+        "--po2-mbar",
+        type=float,
+        default=None,
+        help="--axis pressure: hold pO2 at this value [mbar] at every pressure",
     )
     parser.add_argument(
         "--pressures",
@@ -314,7 +348,10 @@ def parse_args(argv=None):
         action="store_true",
         help="write JSON only; do not run plot_gpp_diagnostics.py",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if (args.pco2_mbar is not None or args.po2_mbar is not None) and args.axis != "pressure":
+        parser.error("--pco2-mbar / --po2-mbar need --axis pressure")
+    return args
 
 
 def plot_output_dir(json_path, plot_dir=None):
@@ -375,10 +412,11 @@ def run_tasks(tasks, args):
             and existing.get("gpp") is not None
         ):
             continue
-        overrides = None if pressure is None else pressure_overrides(atmos, pressure)
+        held = gas_overrides(args.pco2_mbar, args.po2_mbar)
+        overrides = None if pressure is None else pressure_overrides(atmos, pressure, held)
         pending.append((
             atmos, mass, mstar, au, physics, pressure, overrides,
-            workdir_suffix(atmos, mass, mstar, au, physics, pressure, args.x_fe),
+            workdir_suffix(atmos, mass, mstar, au, physics, pressure, args.x_fe, held),
         ))
 
     if not pending:

@@ -29,6 +29,8 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from atmos_presets import (
     CO2_SCALINGS,
+    gas_overrides,
+    gas_tag,
     default_physics_mode,
     iron_tag,
     resolve_atmos_type,
@@ -47,26 +49,6 @@ MASS_BRACKET = (0.01, 100.0)
 NOACK_MASS_RANGE = (0.8, 2.0)
 # Above ~1.8 R_earth planets are likely to keep a gas envelope (Fulton et al. 2017).
 ROCKY_RADIUS_MAX = 1.8
-
-
-def gas_overrides(pco2_mbar=None, po2_mbar=None):
-    """atmos_params overrides [bar] from the CLI values [mbar]; None if unset."""
-    overrides = {}
-    if pco2_mbar is not None:
-        overrides["pCO2"] = pco2_mbar * 1.0e-3
-    if po2_mbar is not None:
-        overrides["pO2"] = po2_mbar * 1.0e-3
-    return overrides or None
-
-
-def gas_tag(overrides=None):
-    """`_pco2_0p36mbar` etc.; empty without overrides."""
-    tag = ""
-    for key in ("pCO2", "pO2"):
-        if overrides and overrides.get(key) is not None:
-            mbar = f"{overrides[key] * 1.0e3:g}".replace(".", "p")
-            tag += f"_{key.lower()}_{mbar}mbar"
-    return tag
 
 
 def surface_pressure_bar(mass, atmos, co2_scaling, x_fe, overrides=None):

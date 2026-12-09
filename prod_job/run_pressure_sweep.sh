@@ -18,7 +18,8 @@
 #
 # ATMOS: n2 (Earth air) or mars (95% CO2). PHYSICS empty uses the mix's
 # default (earth for n2, other for mars). X_FE empty is Earth-like iron
-# (0.35); 0.25 is Mars-like.
+# (0.35); 0.25 is Mars-like. PCO2_MBAR / PO2_MBAR hold that partial pressure
+# at every pressure and scale only the other gases (run_paradise_comparison.sh).
 
 set -e
 
@@ -30,12 +31,16 @@ module load HDF5/1.12.2-gompi-2022a
 
 source ~/env/exoplasim_16cpu/bin/activate
 
-ATMOS=n2
-PHYSICS=
-X_FE=
-MASS=1
-YEARS=30
-PRESSURES=0.5,1,3,5,7,9
+# Settings. Each can also come from the environment (see
+# run_paradise_comparison.sh).
+ATMOS=${ATMOS:-n2}
+PHYSICS=${PHYSICS:-}
+X_FE=${X_FE:-}
+MASS=${MASS:-1}
+PCO2_MBAR=${PCO2_MBAR:-}
+PO2_MBAR=${PO2_MBAR:-}
+YEARS=${YEARS:-30}
+PRESSURES=${PRESSURES:-0.5,1,3,5,7,9}
 
 export EXOPLASIM_NCPUS=4
 CORES=${SLURM_NTASKS:-24}
@@ -52,6 +57,14 @@ if [ -n "$X_FE" ]; then
 fi
 if [ "$MASS" != "1" ]; then
     OUTPUT="${OUTPUT}_m${MASS//./}"
+fi
+if [ -n "$PCO2_MBAR" ]; then
+    EXTRA+=(--pco2-mbar "$PCO2_MBAR")
+    OUTPUT="${OUTPUT}_pco2_${PCO2_MBAR//./p}mbar"
+fi
+if [ -n "$PO2_MBAR" ]; then
+    EXTRA+=(--po2-mbar "$PO2_MBAR")
+    OUTPUT="${OUTPUT}_po2_${PO2_MBAR//./p}mbar"
 fi
 
 # Run once, not under srun (see run_job.sh). --max-minutes 0: no per-point
