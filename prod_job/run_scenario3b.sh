@@ -2,7 +2,7 @@
 #SBATCH --job-name=scenario3b
 #SBATCH --partition=batch
 #SBATCH --nodes=1
-#SBATCH --ntasks=24                   # 6 pressures x 4 MPI ranks, all at once
+#SBATCH --ntasks=24                   # 6 points x 4 MPI ranks at once
 #SBATCH --ntasks-per-node=24
 #SBATCH --mem=60G
 #SBATCH --time=72:00:00
