@@ -40,7 +40,7 @@ from atmos_presets import (
 )
 from run_gpp_diagnostics import DEFAULT_MAX_MINUTES, parse_float_list
 
-DEFAULT_PRESSURES = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 3.0, 5.0, 7.0, 9.0]
+DEFAULT_PRESSURES = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 5.0, 7.0, 9.0]
 DEFAULT_YEARS = 1
 MSTAR = 1.0
 AU = 1.0
