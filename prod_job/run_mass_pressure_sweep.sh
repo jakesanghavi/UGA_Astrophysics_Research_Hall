@@ -45,7 +45,7 @@ CO2_SCALING=${CO2_SCALING:-mixing_ratio}
 # CO2_SCALING=partial_pressure both are held at every mass.
 PCO2_MBAR=${PCO2_MBAR:-}
 PO2_MBAR=${PO2_MBAR:-}
-YEARS=${YEARS:-30}
+YEARS=${YEARS:-120}
 PRESSURES=${PRESSURES:-0.5,0.75,1,1.5,3,5,7,9}
 
 export EXOPLASIM_NCPUS=4
