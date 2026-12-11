@@ -265,7 +265,7 @@ python plot_pressure_sweep.py pressure_sweep.json --mass-sweep .
 ```
 
 On Sapelo2, `sbatch run_pressure_sweep.sh` (from `prod_job/`) runs
-0.5, 1, 3, 5, 7 and 9 bar for 30 years with all six points at once (24 cores).
+0.5, 0.75, 1, 1.5, 3, 5, 7 and 9 bar for 30 years with all eight points at once (32 cores).
 Edit `ATMOS` (`n2` or `mars`), `PHYSICS`, `X_FE` (e.g. 0.25 for
 Mars-like iron), `MASS`, `YEARS` and `PRESSURES` at the top of the script;
 the output name follows them (`pressure_sweep_mars_xfe025.json`). Copy `pressure_sweep.json`
@@ -338,6 +338,12 @@ Scenario 3a (0.04 mbar) has no script: 40 ppm is below the C3 compensation
 point, so β = 0 and GPP is zero on every planet. Scenario 1 is
 `run_mass_pressure_sweep.sh` with its defaults. `run_paradise_comparison.sh`
 and `run_scenario2.sh` differ only in whether mass follows pressure.
+
+Resubmitting a script into an existing JSON runs only the pressures not yet in
+it (and crashed points) and merges them in, so 0.75 and 1.5 bar can be added
+to older 6-point results. Keep `YEARS` the same as the original run: the JSON
+keeps one `years` value. `PRESSURES=0.75,1.5 sbatch run_scenario2.sh` limits
+a job to given points.
 
 ```bash
 sbatch run_scenario2.sh

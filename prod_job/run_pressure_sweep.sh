@@ -2,9 +2,9 @@
 #SBATCH --job-name=pressureSweep
 #SBATCH --partition=batch
 #SBATCH --nodes=1
-#SBATCH --ntasks=24                   # 6 pressures x 4 MPI ranks, all at once
-#SBATCH --ntasks-per-node=24
-#SBATCH --mem=60G
+#SBATCH --ntasks=32                   # 8 pressures x 4 MPI ranks, all at once
+#SBATCH --ntasks-per-node=32
+#SBATCH --mem=80G
 #SBATCH --time=24:00:00
 #SBATCH --output=%x_%j.out
 #SBATCH --mail-user=js42202@uga.edu
@@ -40,7 +40,7 @@ MASS=${MASS:-1}
 PCO2_MBAR=${PCO2_MBAR:-}
 PO2_MBAR=${PO2_MBAR:-}
 YEARS=${YEARS:-30}
-PRESSURES=${PRESSURES:-0.5,1,3,5,7,9}
+PRESSURES=${PRESSURES:-0.5,0.75,1,1.5,3,5,7,9}
 
 export EXOPLASIM_NCPUS=4
 CORES=${SLURM_NTASKS:-24}
