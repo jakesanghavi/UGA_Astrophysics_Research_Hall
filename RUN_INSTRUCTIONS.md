@@ -265,7 +265,7 @@ python plot_pressure_sweep.py pressure_sweep.json --mass-sweep .
 ```
 
 On Sapelo2, `sbatch run_pressure_sweep.sh` (from `prod_job/`) runs
-0.5, 0.75, 1, 1.25, 1.5, 1.75, 3, 5, 7 and 9 bar for 30 years, six points at a time on 24 cores; size a job to its missing points with `sbatch --ntasks=N --ntasks-per-node=N --mem=...`.
+0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3, 5, 7 and 9 bar for 30 years, six points at a time on 24 cores; size a job to its missing points with `sbatch --ntasks=N --ntasks-per-node=N --mem=...`.
 Edit `ATMOS` (`n2` or `mars`), `PHYSICS`, `X_FE` (e.g. 0.25 for
 Mars-like iron), `MASS`, `YEARS` and `PRESSURES` at the top of the script;
 the output name follows them (`pressure_sweep_mars_xfe025.json`). Copy `pressure_sweep.json`
