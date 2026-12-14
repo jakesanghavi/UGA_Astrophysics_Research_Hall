@@ -16,7 +16,10 @@ and records annual means:
     python yearly_history.py custom_earthlike_model_diag_n2_earth_pmass_co2mix_m*_P* \\
         --output history_n2_pmass_co2mix.json
 
-Writes the JSON, <stem>.png (one line per run folder) and prints the drift
+A run continued with `run_mass_pressure_sweep.py --extend` (folder
+`<folder>_y<start year>`) is joined to its original folder as one run.
+
+Writes the JSON, <stem>.png (one panel per run) and prints the drift
 over the last --window years. Years already in the JSON are skipped, so an
 interrupted job can be resubmitted.
 """
@@ -36,6 +39,7 @@ import numpy as np
 from gpp_terms import area_mean, land_gpp_summary, land_mask_from_lsm
 
 RAW_YEAR = re.compile(r"^MOST\.(\d{5})$")
+EXTENSION = re.compile(r"_y\d+$")
 VARIABLES = ["veggpp", "veglai", "ts", "lsm", "ntr"]
 # pyburn writes namelist radii as metres over this Earth radius.
 PYBURN_EARTH_RADIUS_M = 6371220.0
@@ -76,8 +80,13 @@ def planet_constants(workdir):
     }
 
 
+def run_name(workdir):
+    """Folder name without an --extend `_y<start year>` suffix."""
+    return EXTENSION.sub("", os.path.basename(os.path.normpath(workdir)))
+
+
 def run_label(workdir):
-    name = os.path.basename(os.path.normpath(workdir))
+    name = run_name(workdir)
     pressure = re.search(r"_P(\d+(?:p\d+)?)$", name)
     mass = re.search(r"_m(\d+(?:p\d+)?)", name)
     if pressure:
@@ -89,7 +98,7 @@ def run_label(workdir):
 
 
 def sort_key(workdir):
-    match = re.search(r"_P(\d+(?:p\d+)?)$", os.path.normpath(workdir))
+    match = re.search(r"_P(\d+(?:p\d+)?)$", run_name(workdir))
     return (0, float(match.group(1).replace("p", "."))) if match else (1, workdir)
 
 
@@ -164,33 +173,53 @@ def print_summary(runs, window):
               f"{fmt(d_ts, '>+6.2f')} {last['toa_net']:>+6.1f}")
 
 
-def plot_history(runs, path):
+def plot_history(runs, path, window=20):
+    """One panel per run: GPP and LAI over their mean of the last `window` years."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    panels = [
-        ("gpp_pgc_yr", "Whole-planet GPP [Pg C yr$^{-1}$]"),
-        ("lai", "Land leaf area index"),
-        ("ts_global_C", "Global mean surface temperature [$^\\circ$C]"),
-        ("toa_net", "Net TOA radiation [W m$^{-2}$]"),
-    ]
-    fig, axes = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
-    names = sorted(runs, key=lambda n: sort_key(runs[n]["workdir"]))
-    colors = plt.cm.viridis(np.linspace(0.0, 0.9, max(len(names), 1)))
-    for ax, (key, ylabel) in zip(axes.flat, panels):
-        for color, name in zip(colors, names):
-            years = runs[name]["years"]
-            ax.plot([rec["year"] + 1 for rec in years], [rec[key] for rec in years],
-                    color=color, lw=1.4, marker="o" if len(years) < 3 else None,
-                    ms=3, label=run_label(runs[name]["workdir"]))
-        ax.set_ylabel(ylabel)
+    names = [n for n in sorted(runs, key=lambda n: sort_key(runs[n]["workdir"]))
+             if runs[n]["years"]]
+    if not names:
+        return
+    ncols = min(4, len(names))
+    nrows = -(-len(names) // ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.2 * ncols, 2.4 * nrows + 0.9),
+                             sharex=True, sharey=True, squeeze=False)
+    series = [("gpp_pgc_yr", "GPP", "#257de0"), ("lai", "Leaf area index", "#f47230")]
+    for ax, name in zip(axes.flat, names):
+        years = runs[name]["years"]
+        x = [rec["year"] + 1 for rec in years]
+        ax.axhspan(0.95, 1.05, color="0.92", lw=0)
+        ax.axhline(1.0, color="0.6", lw=0.8)
+        for key, label, color in series:
+            y = np.array([rec[key] for rec in years], dtype=float)
+            ref = np.mean(y[-window:])
+            ax.plot(x, y / ref if ref else y, color=color, lw=1.4, label=label)
+        tail = years[-window:]
+        gpp = np.mean([rec["gpp_pgc_yr"] for rec in tail])
+        t_land = np.mean([rec["ts_land_C"] for rec in tail])
+        d_gpp = drift(years, "gpp_pgc_yr", window)
+        note = f"{gpp:.0f} Pg C/yr, land {t_land:.0f} °C"
+        if d_gpp is not None and gpp:
+            note += f"\nGPP drift {100 * d_gpp / gpp:+.1f}%/decade"
+        ax.set_title(run_label(runs[name]["workdir"]), fontsize=9)
+        ax.text(0.97, 0.05, note, transform=ax.transAxes, ha="right", va="bottom",
+                fontsize=7, color="0.25")
         ax.grid(alpha=0.3)
-    axes[1, 1].axhline(0.0, color="0.5", lw=0.8)
-    for ax in axes[1]:
+        ax.set_ylim(0.0, 1.35)
+    for ax in axes.flat[len(names):]:
+        ax.set_visible(False)
+    for ax in axes[-1]:
         ax.set_xlabel("Model year")
-    axes[0, 0].legend(fontsize=8, frameon=False)
-    fig.tight_layout()
+    for ax in axes[:, 0]:
+        ax.set_ylabel(f"/ last-{window}-yr mean")
+    handles, labels = axes.flat[0].get_legend_handles_labels()
+    handles.append(plt.Rectangle((0, 0), 1, 1, color="0.92"))
+    labels.append("within ±5%")
+    fig.legend(handles, labels, loc="upper center", ncol=3, frameon=False, fontsize=9)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.5 / fig.get_figheight()))
     fig.savefig(path, dpi=200)
     plt.close(fig)
     print(f"Wrote {path}")
@@ -199,7 +228,7 @@ def plot_history(runs, path):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("workdirs", nargs="+", help="run folders (globs are expanded)")
+    parser.add_argument("workdirs", nargs="*", help="run folders (globs are expanded)")
     parser.add_argument("--output", default="yearly_history.json")
     parser.add_argument("--workers", type=int,
                         default=int(os.environ.get("EXOPLASIM_WORKERS", os.cpu_count() or 1)))
@@ -208,11 +237,21 @@ def parse_args(argv=None):
     parser.add_argument("--window", type=int, default=20,
                         help="years used for the drift estimate")
     parser.add_argument("--force", action="store_true", help="reread years already saved")
+    parser.add_argument("--plot-only", action="store_true",
+                        help="replot an existing --output JSON without reading run folders")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.plot_only:
+        runs = load_history(args.output)
+        if not runs:
+            print(f"No history in {args.output}.")
+            return 1
+        print_summary(runs, args.window)
+        plot_history(runs, os.path.splitext(args.output)[0] + ".png", args.window)
+        return 0
     workdirs = []
     for pattern in args.workdirs:
         matches = glob.glob(pattern) or [pattern]
@@ -226,16 +265,19 @@ def main(argv=None):
     tasks = []
     constants = {}
     for workdir in workdirs:
-        name = os.path.basename(os.path.normpath(workdir))
+        name = run_name(workdir)
         constants[name] = planet_constants(workdir)
         run = runs.setdefault(name, {"workdir": workdir, "years": []})
-        run["workdir"] = workdir
+        if not EXTENSION.search(workdir.rstrip(os.sep)):
+            run["workdir"] = workdir
         run.update(constants[name])
         have = {rec["year"] for rec in run["years"]}
+        have.update(year for _, task_name, year in tasks if task_name == name)
         years = raw_years(workdir)
         wanted = set(years[::args.every]) | set(years[-1:])
         missing = sorted(wanted - have)
-        print(f"{name}: {len(years)} raw years, {len(missing)} to read")
+        print(f"{os.path.basename(os.path.normpath(workdir))}: {len(years)} raw years, "
+              f"{len(missing)} to read")
         tasks.extend((workdir, name, year) for year in missing)
 
     done = 0
@@ -255,7 +297,7 @@ def main(argv=None):
 
     save_history(args.output, runs)
     print_summary(runs, args.window)
-    plot_history(runs, os.path.splitext(args.output)[0] + ".png")
+    plot_history(runs, os.path.splitext(args.output)[0] + ".png", args.window)
     return 0
 
 

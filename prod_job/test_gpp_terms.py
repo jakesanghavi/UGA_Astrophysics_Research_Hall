@@ -1305,5 +1305,50 @@ class TestMassPressureSweep(unittest.TestCase):
                       mps.workdir_suffix("n2", "earth", point, "partial_pressure", None, overrides))
 
 
+class TestExtendRuns(unittest.TestCase):
+    def test_extend_finds_restarts_and_names_output(self):
+        import contextlib
+        import io
+        import run_mass_pressure_sweep as mps
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "sweep.json")
+            with open(source, "w") as handle:
+                json.dump({"years": 100, "records": [
+                    {"p_target_bar": 1.0, "gpp": 1e-8},
+                    {"p_target_bar": 3.0, "gpp": None},
+                ]}, handle)
+            args = mps.parse_args(["--pressures", "1,3,5", "--years", "100", "--extend",
+                                   "--output", source, "--restart-dir", tmp])
+            self.assertEqual(args.output, os.path.join(tmp, "sweep_200yr.json"))
+            self.assertEqual(args.start_year, 100)
+            point = mps.plan_points([1.0], "n2", "mixing_ratio", None)[0]
+            base = mps.workdir_suffix("n2", "earth", point, "mixing_ratio", None)
+            restart = mps.restart_file(args, base)
+            self.assertTrue(restart.endswith(f"custom_earthlike_model{base}/MOST_REST.00099"))
+            os.makedirs(os.path.dirname(restart))
+            open(restart, "w").close()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                mps.main(["--pressures", "1,3,5", "--years", "100", "--extend",
+                          "--output", source, "--restart-dir", tmp, "--dry-run"])
+            log = out.getvalue()
+            self.assertIn(f"P=1: {restart}", log)
+            self.assertIn("P=3: no finished run", log)
+            self.assertIn("P=5: no finished run", log)
+
+    def test_restart_timestep_reads_old_namelist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "plasim_namelist"), "w") as handle:
+                handle.write(" &plasim_nl\n MPSTEP  =  5.0\n NSTPW = 1440\n /\n")
+            self.assertEqual(mh.restart_timestep(os.path.join(tmp, "MOST_REST.00099")), 5.0)
+
+    def test_history_joins_extended_folder(self):
+        import yearly_history as yh
+        base = "custom_earthlike_model_diag_n2_earth_pmass_co2mix_m1_P1"
+        self.assertEqual(yh.run_name(base + "_y100"), base)
+        self.assertEqual(yh.sort_key(base + "_y100"), yh.sort_key(base))
+        self.assertEqual(yh.run_label(base + "_y100"), yh.run_label(base))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
