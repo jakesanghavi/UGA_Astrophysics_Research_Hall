@@ -569,6 +569,17 @@ def extract_gpp_diagnostics(
     return record
 
 
+def restart_timestep(restart_file):
+    """MPSTEP [min] from the plasim_namelist next to a restart file."""
+    path = os.path.join(os.path.dirname(os.path.abspath(restart_file)), "plasim_namelist")
+    with open(path) as handle:
+        for line in handle:
+            key, _, value = line.partition("=")
+            if key.strip().upper() == "MPSTEP":
+                return float(value.strip().rstrip(","))
+    raise RuntimeError(f"no MPSTEP in {path}")
+
+
 def calculate_veg(
     mass_ratio,
     mstar,
@@ -583,7 +594,10 @@ def calculate_veg(
     pressure_scaling="fixed",
     co2_scaling="mixing_ratio",
     x_fe=None,
+    restart=None,
 ):
+    """restart: {"file": MOST_REST path, "year": first year number} continues an
+    earlier run from its restart file with that run's timestep."""
     bulk = planet_bulk(mass_ratio, x_fe)
     r_new = bulk["radius"]
     g_new = bulk["gravity"]
@@ -691,9 +705,15 @@ def calculate_veg(
     for attempt in range(MAX_RETRIES + 1):
         # Halve the timestep on each retry (down to the floor); a finer step is a
         # more deterministic stability fix than reseeding alone.
-        local_params['timestep'] = planet_timestep(
-            g_new, attempt=attempt, p_surf_bar=p_surf
-        )
+        if restart is None:
+            local_params['timestep'] = planet_timestep(
+                g_new, attempt=attempt, p_surf_bar=p_surf
+            )
+        else:
+            dt0 = restart_timestep(restart["file"])
+            local_params['timestep'] = snap_timestep_min(
+                dt0 / (2 ** attempt), floor=min(MIN_TIMESTEP_MIN, dt0))
+            local_params['restartfile'] = os.path.abspath(restart["file"])
         try:
             shutil.rmtree(f"custom_earthlike_model{to_append}")
             shutil.rmtree(f"custom_earthlike_model_crashed{to_append}")
@@ -727,6 +747,8 @@ def calculate_veg(
 
         planet.debug = True
         planet.verbose = True
+        if restart is not None:
+            planet.currentyear = int(restart["year"])
 
         planet.configure(**local_params)
         air_ppmv = co2_ppmv_from_params(local_params)
@@ -758,11 +780,8 @@ def calculate_veg(
             break  # success
 
         if attempt < MAX_RETRIES:
-            next_dt = planet_timestep(
-                g_new, attempt=attempt + 1, p_surf_bar=p_surf
-            )
             print(f"[calculate_veg] run crashed (mass={mass_ratio}, mstar={mstar}, "
-                  f"au={au}); retrying with a new seed and timestep={next_dt:.1f} min "
+                  f"au={au}); retrying with a new seed and half the timestep "
                   f"({attempt + 1}/{MAX_RETRIES})")
 
     if planet == 0 or planet is None:
@@ -814,7 +833,8 @@ def calculate_veg(
 
 def diag_grid_point(mass_ratio, mstar, au, resolution, workdir_suffix, atmos_type,
                     physics_mode=None, atmos_params=None, configure_kwargs=None,
-                    pressure_scaling="fixed", co2_scaling="mixing_ratio", x_fe=None):
+                    pressure_scaling="fixed", co2_scaling="mixing_ratio", x_fe=None,
+                    restart=None):
     """Worker entry for the GPP-term diagnostic (isolated process, like `_grid_point`)."""
     return calculate_veg(
         mass_ratio,
@@ -830,6 +850,7 @@ def diag_grid_point(mass_ratio, mstar, au, resolution, workdir_suffix, atmos_typ
         pressure_scaling=pressure_scaling,
         co2_scaling=co2_scaling,
         x_fe=x_fe,
+        restart=restart,
     )
 
 

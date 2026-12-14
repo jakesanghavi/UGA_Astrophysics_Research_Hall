@@ -15,6 +15,15 @@ With --co2-scaling partial_pressure both are then held at every mass:
 
     python run_mass_pressure_sweep.py --co2-scaling partial_pressure --pco2-mbar 0.36
 
+--extend continues every finished point of that JSON from its last restart
+file for --years more years, in new folders (`<folder>_y<start year>`), and
+writes `<stem>_<total>yr.json`; the original folders and JSON are untouched.
+--restart-dir points at a copy of the old folders (each needs its last
+MOST_REST and plasim_namelist).
+
+    python run_mass_pressure_sweep.py --co2-scaling partial_pressure --pco2-mbar 4 \
+        --years 100 --extend
+
 Records match the fixed-mass sweep (`p_target_bar`, `mass_ratio`,
 `radius_rearth`, `gravity`), so `plot_pressure_sweep.py` plots them.
 """
@@ -121,11 +130,12 @@ def load_records(path):
 def save_records(path, args, records):
     bundle = {
         "axis": "pressure_mass",
-        "years": args.years,
+        "years": getattr(args, "total_years", args.years),
         "atmos": args.atmos,
         "co2_scaling": args.co2_scaling,
         "gas_overrides": getattr(args, "overrides", None),
         "x_fe": args.x_fe,
+        "extended_from": getattr(args, "extend_source", None),
         "records": sorted(records, key=lambda rec: rec["p_target_bar"]),
     }
     with open(path, "w") as handle:
@@ -154,6 +164,10 @@ def parse_args(argv=None):
     parser.add_argument("--output", default=None,
                         help="default: pressure_sweep_<atmos>_pmass_<co2>[_xfe..].json")
     parser.add_argument("--force", action="store_true", help="rerun finished points")
+    parser.add_argument("--extend", action="store_true",
+                        help="continue the finished points of --output for --years more years")
+    parser.add_argument("--restart-dir", default=".",
+                        help="where the old run folders are (with --extend)")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the pressure -> mass -> radius table only")
     args = parser.parse_args(argv)
@@ -161,7 +175,22 @@ def parse_args(argv=None):
     if args.output is None:
         args.output = (f"pressure_sweep_{args.atmos}{scenario_tag('mass', args.co2_scaling)}"
                        f"{gas_tag(args.overrides)}{iron_tag(args.x_fe)}.json")
+    if args.extend:
+        args.extend_source = args.output
+        try:
+            with open(args.output) as handle:
+                args.start_year = int(json.load(handle)["years"])
+        except (OSError, ValueError, KeyError) as exc:
+            parser.error(f"--extend needs a finished run in {args.output}: {exc}")
+        args.total_years = args.start_year + args.years
+        args.output = f"{os.path.splitext(args.output)[0]}_{args.total_years}yr.json"
     return args
+
+
+def restart_file(args, base_suffix):
+    folder = os.path.join(os.path.abspath(args.restart_dir),
+                          f"custom_earthlike_model{base_suffix}")
+    return os.path.join(folder, f"MOST_REST.{args.start_year - 1:05d}")
 
 
 def main(argv=None):
@@ -179,6 +208,24 @@ def main(argv=None):
         notes = point_warnings(point)
         print(f"{point['p_target_bar']:8g} {point['mass']:8.3f} {point['radius_rearth']:8.3f} "
               f"{point['gravity']:9.2f}  {'; '.join(notes)}")
+    restarts = {}
+    if args.extend:
+        source = {rec["p_target_bar"]: rec for rec in load_records(args.extend_source)}
+        print(f"Extending {args.extend_source} from year {args.start_year} "
+              f"to {args.total_years} -> {args.output}")
+        for point in points:
+            base = workdir_suffix(args.atmos, physics, point, args.co2_scaling, args.x_fe,
+                                  args.overrides)
+            path = restart_file(args, base)
+            if source.get(point["p_target_bar"], {}).get("gpp") is None:
+                print(f"  P={point['p_target_bar']:g}: no finished run in the source JSON, skipped")
+            elif not os.path.isfile(path):
+                print(f"  P={point['p_target_bar']:g}: missing {path}, skipped")
+            else:
+                restarts[point["p_target_bar"]] = {"file": path, "year": args.start_year,
+                                                   "suffix": f"{base}_y{args.start_year}"}
+                print(f"  P={point['p_target_bar']:g}: {path}")
+        points = [point for point in points if point["p_target_bar"] in restarts]
     if args.dry_run:
         return 0
 
@@ -199,16 +246,20 @@ def main(argv=None):
         return 0
 
     def submit_args(point):
-        return (point["mass"], MSTAR, AU, mh.RESOLUTION,
-                workdir_suffix(args.atmos, physics, point, args.co2_scaling, args.x_fe,
-                               args.overrides),
-                args.atmos, physics, args.overrides, None, "mass", args.co2_scaling, args.x_fe)
+        restart = restarts.get(point["p_target_bar"])
+        suffix = restart["suffix"] if restart else workdir_suffix(
+            args.atmos, physics, point, args.co2_scaling, args.x_fe, args.overrides)
+        return (point["mass"], MSTAR, AU, mh.RESOLUTION, suffix,
+                args.atmos, physics, args.overrides, None, "mass", args.co2_scaling, args.x_fe,
+                restart and {"file": restart["file"], "year": restart["year"]})
 
     def store(record, point):
         record["p_target_bar"] = point["p_target_bar"]
         record["x_fe"] = args.x_fe
         record["co2_scaling"] = args.co2_scaling
         record["gas_overrides"] = args.overrides
+        if args.extend:
+            record["start_year"] = args.start_year
         done[point["p_target_bar"]] = record
         save_records(args.output, args, list(done.values()))
         status = ("TIMED OUT" if record.get("timed_out") else "CRASH") if record.get("crashed") \

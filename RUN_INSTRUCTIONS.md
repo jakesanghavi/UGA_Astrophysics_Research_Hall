@@ -350,6 +350,24 @@ sbatch run_scenario2.sh
 python plot_pressure_sweep.py pressure_sweep_n2_pmass_co2pp_pco2_0p36mbar.json
 ```
 
+### Extending finished runs
+
+`EXTEND=1` continues every finished point of a scenario's JSON from its last
+restart file (`MOST_REST.<years-1>`) for `YEARS` more years, with the timestep
+that run used. Each point runs in a new folder `<old folder>_y<start year>`,
+years are numbered on from the old run, and results go to
+`<stem>_<total>yr.json`; the old folders and JSON are not touched. The
+scenario wrappers set `YEARS=100`, so this takes a 100-year run to 200:
+
+```bash
+EXTEND=1 sbatch run_scenario3b.sh
+```
+
+Crashed points and points with no restart file are skipped (listed in the
+log). If the old folders were moved, `RESTART_DIR=<dir>` points at the
+copy; each folder there needs its last `MOST_REST` and `plasim_namelist`.
+Directly: `run_mass_pressure_sweep.py ... --years 100 --extend [--restart-dir DIR]`.
+
 `run_gpp_diagnostics.py --axis pressure --pco2-mbar X --po2-mbar Y` holds those
 partial pressures at every pressure and scales only the other gases.
 
@@ -368,7 +386,8 @@ python yearly_history.py 'custom_earthlike_model_diag_n2_earth_pmass_co2mix_m*_P
 It writes the JSON, a four-panel `.png`, and prints each run's drift per
 decade over the last `--window` years (default 20). About 3 s per model year
 per core; `--every N` reads every Nth year; rerunning skips years already in
-the JSON. Sapelo2: `sbatch run_yearly_history.sh` (`RUNS`, `OUTPUT`, `EVERY`,
+the JSON. The same glob matches extended folders (`..._P1_y100`), which are
+joined to their original folder as one run. Sapelo2: `sbatch run_yearly_history.sh` (`RUNS`, `OUTPUT`, `EVERY`,
 `WINDOW`).
 
 ## Tests and smoke runs

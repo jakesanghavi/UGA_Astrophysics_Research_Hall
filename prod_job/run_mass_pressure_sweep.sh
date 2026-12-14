@@ -24,6 +24,11 @@
 # CO2_SCALING: mixing_ratio, partial_pressure or surface_area, as in
 # RUN_CONFIGS. partial_pressure holds pCO2 and pO2, so it only works for
 # N2-dominated air (n2); the run stops otherwise.
+#
+# EXTEND=1 continues the finished points of that JSON from their last restart
+# file for YEARS more years, into <stem>_<total>yr.json:
+#   EXTEND=1 sbatch run_scenario3b.sh      (100 more years after 100)
+# RESTART_DIR: where the old run folders are, if not prod_job/.
 
 set -e
 
@@ -47,6 +52,8 @@ PCO2_MBAR=${PCO2_MBAR:-}
 PO2_MBAR=${PO2_MBAR:-}
 YEARS=${YEARS:-120}
 PRESSURES=${PRESSURES:-0.5,0.75,1,1.25,1.5,1.75,2,3,5,7,9}
+EXTEND=${EXTEND:-}
+RESTART_DIR=${RESTART_DIR:-}
 
 export EXOPLASIM_NCPUS=4
 CORES=${SLURM_NTASKS:-24}
@@ -65,10 +72,16 @@ fi
 if [ -n "$PO2_MBAR" ]; then
     EXTRA+=(--po2-mbar "$PO2_MBAR")
 fi
+if [ -n "$EXTEND" ]; then
+    EXTRA+=(--extend)
+fi
+if [ -n "$RESTART_DIR" ]; then
+    EXTRA+=(--restart-dir "$RESTART_DIR")
+fi
 
 # Print the pressure -> mass -> radius table into the log before running.
 python run_mass_pressure_sweep.py --atmos "$ATMOS" --pressures "$PRESSURES" \
-    --co2-scaling "$CO2_SCALING" --dry-run "${EXTRA[@]}"
+    --co2-scaling "$CO2_SCALING" --years "$YEARS" --dry-run "${EXTRA[@]}"
 
 # Run once, not under srun (see run_job.sh). --max-minutes 0: no per-point
 # cap; SLURM's --time is the limit for the whole job.
